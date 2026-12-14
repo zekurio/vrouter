@@ -19,6 +19,13 @@ dev:
 dev-web:
     pnpm --dir web dev
 
+# The UI alone on :5173 with sample data. Needs no Go server and no accounts.
+demo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -d web/node_modules || pnpm --dir web install --frozen-lockfile
+    pnpm --dir web dev:mock
+
 # Format Go and the UI.
 fmt:
     golangci-lint fmt

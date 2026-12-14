@@ -1,14 +1,6 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": [
-    "typescript",
-    "unicorn",
-    "oxc",
-    "react",
-    "import",
-    "jsx-a11y",
-    "promise"
-  ],
+  "plugins": ["typescript", "unicorn", "oxc", "import", "jsx-a11y", "promise"],
   "options": {
     // Type-aware rules run through oxlint-tsgolint.
     "typeAware": true,
@@ -25,20 +17,8 @@
     "browser": true,
     "es2023": true
   },
-  "settings": {
-    "react": { "version": "19" }
-  },
   "rules": {
-    "react-hooks/exhaustive-deps": "error",
-    // The new JSX transform needs no React import.
-    "react/react-in-jsx-scope": "off",
-    // React Compiler rules. The UI doesn't use the compiler.
-    "react/purity": "off",
-    "react/refs": "off",
-    "react/set-state-in-effect": "off",
-    // Duplicates react-hooks/exhaustive-deps.
-    "react/exhaustive-effect-dependencies": "off",
-    // DOM and React types are mutable, so nearly every parameter would need a
+    // DOM and Solid types are mutable, so nearly every parameter would need a
     // hand-written readonly wrapper.
     "typescript/prefer-readonly-parameter-types": "off",
     // Size and complexity limits, roughly matching .golangci.yml.
