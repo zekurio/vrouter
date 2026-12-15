@@ -1,6 +1,6 @@
 # vrouter
 
-A Go model gateway with a React management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI and Anthropic compatible endpoints. One admin key opens the dashboard.
+A Go model gateway with a SolidJS management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI and Anthropic compatible endpoints. One admin key opens the dashboard.
 
 ## Quick start
 
@@ -271,13 +271,13 @@ Open a model in the UI to copy a request or run **Test this model** with a clien
 
 ## Pool charts
 
-The Overview charts each provider pool's allowance, summed across the accounts that report one. It follows the weekly window, or an account's first window when it has no weekly one. The solid line shows what providers reported over the last window. The dashed line projects the next window from a spending rate you pick above the pools: the last 3 hours, the last day, or the average since each window reset. The projection splits that rate evenly across the accounts with allowance left, the way requests rotate, and refills each account when its window resets. Until there is enough history for the rate you picked, it uses the average since the reset.
+The Accounts page charts each provider pool's allowance, summed across the accounts that report one. It follows the weekly window, or an account's first window when it has no weekly one. The solid line shows what providers reported over the last window. The dashed line projects the next window from a spending rate you pick above the pools: the last 3 hours, the last day, or the average since each window reset. The projection splits that rate evenly across the accounts with allowance left, the way requests rotate, and refills each account when its window resets. Until there is enough history for the rate you picked, it uses the average since the reset.
 
 vrouter records a provider's report whenever it reads an account's usage. That happens while requests route through the pool and while the dashboard is open. Codex usage is read at most once a minute. Claude's usage endpoint rate limits a token that asks that often, so vrouter reads it at most every five minutes, and once more before and after it spends a reset. It takes the 5-hour, weekly and Fable windows from the rate-limit headers of each Claude response in between. After a refused read it waits five minutes, or longer when Claude says so. The dashboard keeps the last values meanwhile and marks an account only when they are more than 15 minutes old. A gap in the recorded line is time nobody looked, and the chart draws it straight. Usage spent outside vrouter during a gap shows up at the next report. vrouter keeps 30 days of reports in `usage.sqlite` and drops an account's history when you remove the account.
 
 ## Usage resets
 
-The Accounts page lists the resets each subscription account holds under its name: Claude's 5-hour, weekly, full and Fable resets, and Codex reset credits. Open the list to use one. vrouter asks twice, because a reset cannot be undone. The provider decides whether it applies, and vrouter shows its answer.
+A subscription account can hold resets: Claude's 5-hour, weekly, full and Fable resets, and Codex reset credits. On the Accounts page, **Use a reset** in an account's menu lists them. An account that has run out and holds a usable reset shows a **Use reset** button on its row. vrouter asks twice, because a reset cannot be undone. The provider decides whether it applies, and vrouter shows its answer.
 
 A Fable reset gives back the weekly usage the Fable models spent and refills the 5-hour limit. Claude accepts it before the account reaches a limit. Other resets usually work only at a limit they refill, and the list says so.
 
@@ -340,6 +340,7 @@ curl -H "Authorization: Bearer $VROUTER_ADMIN_KEY" https://your-host/api/keys
 
 ```sh
 just dev                    # Go server on :8080, Vite on :5173
+just demo                   # The UI alone on :5173 with sample data
 just build                  # Build UI and bin/vrouter
 just check                  # golangci-lint, tsc, oxlint, and oxfmt without writing
 just fmt                    # Format Go (gofumpt, goimports) and the UI (oxfmt)
@@ -352,6 +353,8 @@ CI runs the same checks, plus `nix flake check`, on every pull request. The lint
 
 Sign-in works through Vite too. Leave `VROUTER_PUBLIC_URL` unset, or set it to `http://localhost:5173`.
 
+`just demo` needs no Go server and no provider accounts. Vite answers the management API itself from `web/mock`, with sample accounts, models, keys and 45 days of usage. Changes you make work and are forgotten when it restarts. It starts signed in, and the admin key `wrong` shows a failed sign-in. `VROUTER_MOCK=empty pnpm --dir web dev` shows a fresh instance with nothing in it, and adding `VROUTER_MOCK_HOSTED=1` makes account sign-in use the hosted flows.
+
 - `cmd/vrouter` has startup and import commands.
 - `internal/gateway` has routing, provider adapters, authentication, storage, and management handlers.
-- `web/src` has the React UI.
+- `web/src` has the UI, written in SolidJS 2 on UI SDK components. `web/mock` has the sample API behind `just demo`.

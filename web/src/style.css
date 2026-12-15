@@ -1,36 +1,39 @@
+@import "@ui-sdk/core/layer.css";
 @import "tailwindcss";
 
 /* Pages sit on a black canvas and group their content in panels, so structure
    comes from fills rather than rules. well is a recess inside a panel, and
    chip the selected item of a segmented control. Dialogs and menus float
-   above the page, so their fields use field instead of a black well. Static,
-   because providerColor() names the brand colors at runtime. */
+   above the page, so their fields use field instead of a black well. Each
+   colour is light-dark(light, dark), chosen by the color-scheme the theme
+   switch sets. Static, because providerColor() names the brand colours at
+   runtime. */
 @theme static {
   --color-*: initial;
-  --color-bg: #000;
-  --color-surface: #0e0e0e;
-  --color-well: #000;
-  --color-field: #171717;
-  --color-control: #171717;
-  --color-chip: #232323;
-  --color-hover: #181818;
-  --color-border: #1f1f1f;
-  --color-line: #2a2a2a;
-  --color-muted: #8c8c8c;
-  --color-text: #f2f2f2;
-  --color-subtle: #bababa;
-  --color-ink: #f2f2f2;
-  --color-on-ink: #0a0a0a;
-  --color-green: #87c99b;
-  --color-amber: #d4b57a;
-  --color-accent: #79bce9;
-  --color-danger: #ee9e7f;
+  --color-bg: light-dark(#f1f1f1, #000);
+  --color-surface: light-dark(#fff, #0e0e0e);
+  --color-well: light-dark(#f4f4f4, #000);
+  --color-field: light-dark(#f4f4f4, #171717);
+  --color-control: light-dark(#ededed, #171717);
+  --color-chip: light-dark(#fff, #232323);
+  --color-hover: light-dark(#f3f3f3, #181818);
+  --color-border: light-dark(#ebebeb, #1f1f1f);
+  --color-line: light-dark(#dcdcdc, #2a2a2a);
+  --color-muted: light-dark(#6b6b6b, #8c8c8c);
+  --color-text: light-dark(#0d0d0d, #f2f2f2);
+  --color-subtle: light-dark(#474747, #bababa);
+  --color-ink: light-dark(#0d0d0d, #f2f2f2);
+  --color-on-ink: light-dark(#fff, #0a0a0a);
+  --color-green: light-dark(#3f8f58, #87c99b);
+  --color-amber: light-dark(#a57a22, #d4b57a);
+  --color-accent: light-dark(#2b7cb3, #79bce9);
+  --color-danger: light-dark(#b4502a, #ee9e7f);
   --color-white: #fff;
-  --color-brand-openai: #fff;
-  --color-brand-claude: #d97757;
-  --color-brand-xai: #87c99b;
-  --color-brand-gemini: #b6a3eb;
-  --color-brand-other: #b0b4bd;
+  --color-brand-openai: light-dark(#171717, #fff);
+  --color-brand-claude: light-dark(#c96442, #d97757);
+  --color-brand-xai: light-dark(#3f8f58, #87c99b);
+  --color-brand-gemini: light-dark(#7a5fd0, #b6a3eb);
+  --color-brand-other: light-dark(#7d8278, #b0b4bd);
   /* Set per element to the provider it shows. */
   --color-provider: var(--color-brand-other);
 }
@@ -57,35 +60,25 @@
   }
 }
 
-/* The page follows the theme switch, not the system, so light is a variant. */
-@custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
+/* The theme switch puts its choice on <html> as data-color-scheme: light,
+   dark, or system to follow the device. */
+@custom-variant light {
+  &:where([data-color-scheme="light"], [data-color-scheme="light"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: light) {
+    &:where([data-color-scheme="system"], [data-color-scheme="system"] *) {
+      @slot;
+    }
+  }
+}
 
 @layer base {
-  :root[data-theme="light"] {
+  :root[data-color-scheme="light"] {
     color-scheme: light;
-    --color-bg: #f1f1f1;
-    --color-surface: #fff;
-    --color-well: #f4f4f4;
-    --color-field: #f4f4f4;
-    --color-control: #ededed;
-    --color-chip: #fff;
-    --color-hover: #f3f3f3;
-    --color-border: #ebebeb;
-    --color-line: #dcdcdc;
-    --color-muted: #6b6b6b;
-    --color-text: #0d0d0d;
-    --color-subtle: #474747;
-    --color-ink: #0d0d0d;
-    --color-on-ink: #fff;
-    --color-green: #3f8f58;
-    --color-amber: #a57a22;
-    --color-accent: #2b7cb3;
-    --color-danger: #b4502a;
-    --color-brand-openai: #171717;
-    --color-brand-claude: #c96442;
-    --color-brand-xai: #3f8f58;
-    --color-brand-gemini: #7a5fd0;
-    --color-brand-other: #7d8278;
+  }
+  :root[data-color-scheme="system"] {
+    color-scheme: light dark;
   }
   :root {
     color-scheme: dark;
@@ -99,6 +92,17 @@
   }
   body {
     font-size: 13px;
+  }
+  /* A phone pins the navigation to the bottom edge once signed in. The page
+     column and the toasts keep clear of it. */
+  :root {
+    --nav-height: 0px;
+  }
+  @media (max-width: 600px) {
+    :root:has([data-bottom-nav]) {
+      --nav-height: calc(63px + env(safe-area-inset-bottom));
+      --toaster-bottom: calc(var(--nav-height) + 12px);
+    }
   }
   button,
   a {

@@ -15,6 +15,8 @@ let
       root = ../web;
       fileset = lib.fileset.unions [
         ../web/src
+        # vite.config.ts imports it, though only the dev server runs it.
+        ../web/mock
         ../web/public
         ../web/index.html
         ../web/package.json
@@ -37,7 +39,7 @@ let
       prePnpmInstall = ''
         export pnpm_config_force_ignores_platform=true
       '';
-      hash = "sha256-F8C6daEHBMLOu5YF+LeP3+wqelPZe51w40u6+EcX4Vo=";
+      hash = "sha256-NIQnbCGcFhTcGJW/wLo6VYijsANBbizYGJ2CC5COOvM=";
     };
     buildPhase = ''
       runHook preBuild

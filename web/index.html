@@ -13,6 +13,26 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.json" />
     <title>vrouter</title>
+    <script>
+      // The saved theme, before the first paint. The app takes over from here.
+      // #f1f1f1 is the light page colour, --color-bg in style.css.
+      try {
+        var theme = localStorage.getItem("vrouter-theme");
+        var light =
+          theme === "light" ||
+          (theme === "system" &&
+            matchMedia("(prefers-color-scheme: light)").matches);
+        document.documentElement.setAttribute(
+          "data-color-scheme",
+          theme === "light" || theme === "system" ? theme : "dark",
+        );
+        if (light) {
+          document
+            .querySelector('meta[name="theme-color"]')
+            .setAttribute("content", "#f1f1f1");
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
