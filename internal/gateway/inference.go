@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"net/http"
 	"strings"
 	"time"
@@ -8,8 +10,15 @@ import (
 
 // serveInference is the /v1 entry point. Every request needs a client key.
 func (s *server) serveInference(w http.ResponseWriter, r *http.Request) {
+	if inferenceCORS(w, r) {
+		return
+	}
 	principal, ok := s.authorizeInference(w, r)
 	if !ok {
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/responses" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		s.responsesSocket(w, r)
 		return
 	}
 	s.serveInferenceAuthorized(w, r, principal)
@@ -18,36 +27,23 @@ func (s *server) serveInference(w http.ResponseWriter, r *http.Request) {
 // authorizeInference validates the client credential. Keys never authorize
 // management requests; management routes have their own authentication.
 func (s *server) authorizeInference(w http.ResponseWriter, r *http.Request) (inferenceKey, bool) {
-	auth := r.Header.Get("Authorization")
-	key := r.Header.Get("X-Api-Key")
-	if auth != "" {
-		if !strings.HasPrefix(auth, "Bearer ") {
-			writeJSON(w, 401, map[string]string{"error": "Invalid client API key"})
-			return inferenceKey{}, false
-		}
-		bearer := strings.TrimPrefix(auth, "Bearer ")
-		if key != "" && !tokenEqual(key, bearer) {
-			writeJSON(w, 401, map[string]string{"error": "Conflicting client credentials"})
-			return inferenceKey{}, false
-		}
-		key = bearer
-	}
-	if r.URL.Query().Has("key") || r.Header.Get("X-Goog-Api-Key") != "" || key == "" {
-		writeJSON(w, 401, map[string]string{"error": "A valid vrouter client API key is required"})
+	key, err := clientCredential(r)
+	if err != nil {
+		clientError(w, 401, err.Error())
 		return inferenceKey{}, false
 	}
 	if record, ok := s.keyByHash(key); ok {
 		if record.expired(time.Now()) {
-			writeJSON(w, 401, map[string]string{"error": keyExpiredMessage})
+			clientError(w, 401, keyExpiredMessage)
 			return inferenceKey{}, false
 		}
 		return inferenceKey{KeyID: record.ID, KeyName: record.Name}, true
 	}
 	if !s.hasAnyKeys() {
-		writeJSON(w, 503, map[string]string{"error": "Create a vrouter API key to enable client requests"})
+		clientError(w, 503, "Create a vrouter API key to enable client requests")
 		return inferenceKey{}, false
 	}
-	writeJSON(w, 401, map[string]string{"error": "A valid vrouter client API key is required"})
+	clientError(w, 401, "A valid vrouter client API key is required")
 	return inferenceKey{}, false
 }
 
@@ -66,13 +62,13 @@ func (s *server) serveInferenceAuthorized(w http.ResponseWriter, r *http.Request
 	attempt := &inferenceAttempt{principal: principal, startedAt: time.Now().UTC()}
 	id, err := secureID()
 	if err != nil {
-		writeJSON(w, 503, map[string]string{"error": "Usage accounting is unavailable"})
+		clientError(w, 503, "Usage accounting is unavailable")
 		return
 	}
 	attempt.id = id
 	pending := telemetryRecord{ID: id, KeyID: principal.KeyID, KeyName: principal.KeyName, StartedAt: attempt.startedAt}
 	if err := s.store.data.usage.begin(r.Context(), pending); err != nil {
-		writeJSON(w, 503, map[string]string{"error": "Usage accounting is unavailable. Try again shortly."})
+		clientError(w, 503, "Usage accounting is unavailable. Try again shortly.")
 		return
 	}
 	prepared, refused := prepare(recorder, r, attempt)
@@ -176,27 +172,12 @@ func (s *server) finishAttempt(attempt *inferenceAttempt, recorder *attemptWrite
 
 // inference answers every /v1 request that is not a supported POST.
 func (s *server) inference(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodGet && r.URL.Path == "/v1/models" {
-		models, err := s.models(r.Context())
-		if err != nil && len(models) == 0 {
-			writeJSON(w, 502, map[string]string{"error": "Provider catalogs unavailable"})
-			return
-		}
-		data := make([]listedModel, 0, len(models))
-		for _, m := range models {
-			data = append(data, listModel(m))
-		}
-		// object is OpenAI's list marker. has_more, first_id and last_id are
-		// Anthropic's paging fields: the list is always one complete page.
-		list := map[string]any{"object": "list", "data": data, "has_more": false, "first_id": nil, "last_id": nil}
-		if len(data) > 0 {
-			list["first_id"], list["last_id"] = data[0].ID, data[len(data)-1].ID
-		}
-		writeJSON(w, 200, list)
+	if r.Method == http.MethodGet && modelPath(r.URL.Path) {
+		s.serveModels(w, r)
 		return
 	}
 	if inferenceProtocol(r.URL.Path) == "" && imageOperation(r.URL.Path) == "" {
-		writeJSON(w, 404, map[string]string{"error": "Supported endpoints are /v1/models, /v1/responses, /v1/messages, /v1/chat/completions, /v1/images/generations and /v1/images/edits"})
+		clientError(w, 404, "Unknown inference endpoint")
 		return
 	}
 	w.Header().Set("Allow", "POST")
@@ -205,14 +186,19 @@ func (s *server) inference(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) forwardInference(w http.ResponseWriter, r *http.Request, attempt *inferenceAttempt, prepared *preparedInference) {
 	native, pool := prepared.native, prepared.accounts
+	if prepared.count && pool[0].AuthMode == "codex" {
+		prepared.estimateCount(w)
+		return
+	}
 	// Claude fast mode uses paid credits and separate rate limits. Regular
 	// subscription windows cannot admit it, block it, or justify a usage reset.
-	claudeFast := prepared.provider == "claude" && prepared.fast
+	// Token counting also bypasses quota and never redeems a reset.
+	skipQuota := prepared.count || prepared.provider == "claude" && prepared.fast
 	candidates := pool
-	if !claudeFast {
+	if !skipQuota {
 		candidates = s.usableAccounts(r.Context(), pool, native)
 	}
-	resetTried := claudeFast
+	resetTried := skipQuota
 	if len(candidates) == 0 {
 		resetTried = true
 		candidates = s.resetExhaustedPool(r.Context(), pool, native)
@@ -240,11 +226,15 @@ func (s *server) forwardRotation(w http.ResponseWriter, r *http.Request, attempt
 	if !prepared.upstreamStream {
 		client = s.slowClient
 	}
-	return s.tryAccounts(w, r, attempt, rotateAccounts(candidates, s.sequence.Add(1)-1), forwardPlan{
+	return s.tryAccounts(w, r, attempt, s.orderedAccounts(candidates, prepared), forwardPlan{
 		client:  client,
 		request: func(a storedAccount) (*http.Request, error) { return forwardRequest(r, prepared, a) },
 		invalid: "Invalid inference request",
 		deliver: func(resp *http.Response, a storedAccount) {
+			if prepared.count {
+				prepared.deliverCount(w, resp)
+				return
+			}
 			attempt.usage.begin(prepared.upstreamStream)
 			s.deliverInference(w, r, resp, attempt, prepared, a)
 		},
@@ -258,12 +248,7 @@ func (s *server) forwardRotation(w http.ResponseWriter, r *http.Request, attempt
 // forwardRequest builds the provider request for one account.
 func forwardRequest(r *http.Request, prepared *preparedInference, a storedAccount) (*http.Request, error) {
 	channel := prepared.provider
-	target := "https://api.openai.com/v1/responses"
-	if channel == "claude" {
-		target = "https://api.anthropic.com/v1/messages"
-	} else if a.AuthMode == "codex" {
-		target = "https://chatgpt.com/backend-api/codex/responses"
-	}
+	target := prepared.target(a)
 	req, aliases, err := providerInferenceRequest(r.Context(), target, prepared.payload, a, prepared.claudeSessionID)
 	if err != nil {
 		return nil, err
@@ -322,4 +307,33 @@ func (s *server) forwardFailure(w http.ResponseWriter, r *http.Request, resp *ht
 	}
 	failure.write(w)
 	return nil
+}
+
+func (s *server) orderedAccounts(pool []storedAccount, p *preparedInference) []storedAccount {
+	if !s.cfg.StickySessions {
+		return rotateAccounts(pool, s.sequence.Add(1)-1)
+	}
+	sum := sha256.Sum256([]byte(p.affinity))
+	return rotateAccounts(pool, binary.BigEndian.Uint64(sum[:8]))
+}
+
+func (p *preparedInference) target(a storedAccount) string {
+	channel := p.provider
+	target := "https://api.openai.com/v1/responses"
+	if channel == "claude" {
+		target = "https://api.anthropic.com/v1/messages"
+	} else if a.AuthMode == "codex" {
+		target = "https://chatgpt.com/backend-api/codex/responses"
+	}
+	if p.compact {
+		target += "/compact"
+	}
+	if p.count {
+		if channel == "claude" {
+			target += "/count_tokens"
+		} else {
+			target += "/input_tokens"
+		}
+	}
+	return target
 }

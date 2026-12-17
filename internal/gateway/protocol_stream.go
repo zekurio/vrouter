@@ -35,6 +35,9 @@ func (r inferenceBodyReader) Read(p []byte) (int, error) {
 // deliverInference relays a successful provider response and closes its body.
 func (s *server) deliverInference(w http.ResponseWriter, r *http.Request, resp *http.Response, attempt *inferenceAttempt, p *preparedInference, account storedAccount) {
 	defer resp.Body.Close()
+	if p.history != nil {
+		w = &historyWriter{ResponseWriter: w, turn: p.history, stream: p.stream}
+	}
 	var reader io.Reader = inferenceBodyReader{source: resp.Body, attempt: attempt}
 	if len(p.claudeToolNames) > 0 {
 		reader = &claudeToolReader{source: reader, aliases: p.claudeToolNames, stream: p.upstreamStream}
@@ -53,7 +56,7 @@ func (s *server) deliverInference(w http.ResponseWriter, r *http.Request, resp *
 		relayNativeInference(w, r, reader, attempt, p, account)
 		return
 	}
-	reply := &protocolReply{model: attempt.model, status: "in_progress", usage: map[string]any{}}
+	reply := &protocolReply{tools: p.tools, model: attempt.model, status: "in_progress", usage: map[string]any{}}
 	sink := &replySink{reply: reply, native: p.client == p.upstream, account: account}
 	if p.stream {
 		w.Header().Set("Content-Type", "text/event-stream")

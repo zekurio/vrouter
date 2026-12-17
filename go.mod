@@ -3,6 +3,7 @@ module vrouter
 go 1.26.0
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/pierrec/xxHash v0.1.5
 	modernc.org/sqlite v1.60.1
 )

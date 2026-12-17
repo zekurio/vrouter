@@ -27,9 +27,9 @@ const (
 
 func inferenceProtocol(path string) wireProtocol {
 	switch path {
-	case "/v1/responses":
+	case "/v1/responses", "/v1/responses/compact":
 		return responsesProtocol
-	case "/v1/messages":
+	case "/v1/messages", "/v1/messages/count_tokens":
 		return messagesProtocol
 	case "/v1/chat/completions":
 		return chatProtocol
@@ -151,7 +151,13 @@ type preparedInference struct {
 	accounts []storedAccount
 	// images is the Images API operation, generations or edits, of an image
 	// request. Image requests use none of the protocol fields above.
-	images string
+	images         string
+	affinity       string
+	compact, count bool
+	maxOutput      int
+	clamped        string
+	tools          map[string]toolIdentity
+	history        *responseTurn
 }
 
 // Select the model before quota admission. The endpoint only selects the
@@ -162,38 +168,67 @@ func (s *server) prepareInference(w http.ResponseWriter, r *http.Request, attemp
 	if ierr != nil {
 		return nil, ierr
 	}
-	channel, native, accounts, ierr := s.inferenceAccountPool(r.Context(), model)
+	model, effort := modelEffort(model)
+	attempt.model = model
+	p, ierr := s.inferenceAccountPool(r.Context(), model)
 	if ierr != nil {
 		return nil, ierr
 	}
-	p := &preparedInference{client: inferenceProtocol(r.URL.Path), provider: channel, native: native, stream: stream, upstreamStream: stream, accounts: billingPool(accounts)}
-	p.includeUsage = object(payload["stream_options"])["include_usage"] == true
-	p.upstream = responsesProtocol
-	if p.provider == "claude" {
-		p.upstream = messagesProtocol
+	p.client, p.stream, p.upstreamStream = inferenceProtocol(r.URL.Path), stream, stream
+	p.compact = r.URL.Path == "/v1/responses/compact"
+	p.count = r.URL.Path == "/v1/messages/count_tokens"
+	if p.compact && (stream || p.provider != "codex") {
+		return nil, invalidRequest(errors.New("Compaction requires a non-streaming Responses model"))
 	}
+	if p.count && stream {
+		return nil, invalidRequest(errors.New("Token counting does not stream"))
+	}
+	p.includeUsage = object(payload["stream_options"])["include_usage"] == true
 	attempt.native = p.native
+	if p.client == responsesProtocol {
+		if ierr := s.prepareTurn(r, attempt, p, payload); ierr != nil {
+			return nil, ierr
+		}
+	}
+	applyEffort(payload, p.client, effort)
+	explicit := clientSession(r, payload)
 	if ierr := p.encodeUpstreamRequest(payload); ierr != nil {
 		return nil, ierr
 	}
-	if p.provider == "claude" && p.accounts[0].AuthMode == "oauth" {
-		explicit := r.Header.Get("X-Claude-Code-Session-Id")
-		if explicit == "" {
-			explicit = r.Header.Get("X-Session-Id")
-		}
-		if explicit == "" {
-			explicit = r.Header.Get("Session-Id")
-		}
-		if explicit == "" {
-			explicit = r.Header.Get("Session_id")
-		}
-		if explicit == "" {
-			explicit = str(payload["prompt_cache_key"])
-		}
-		p.claudeSessionID = claudeSession(p.payload, attempt.principal.KeyID, explicit)
+	if p.clamped != "" {
+		w.Header().Set("X-Vrouter-Clamped-Parameters", p.clamped)
 	}
+	p.setAffinity(explicit, attempt.principal.KeyID, s.cfg.StickySessions)
 	attempt.speed = p.speed
 	return p, nil
+}
+
+func clientSession(r *http.Request, payload map[string]any) string {
+	for _, header := range []string{"X-Claude-Code-Session-Id", "X-Session-Id", "Session-Id", "Session_id"} {
+		if id := r.Header.Get(header); id != "" {
+			return id
+		}
+	}
+	return str(payload["prompt_cache_key"])
+}
+
+func (p *preparedInference) setAffinity(explicit, key string, sticky bool) {
+	if !sticky && p.accounts[0].AuthMode != "oauth" {
+		return
+	}
+	session := explicit
+	if p.provider == "claude" {
+		p.claudeSessionID = claudeSession(p.payload, key, explicit)
+		session = p.claudeSessionID
+	} else if session == "" {
+		session = p.session
+		if session == "" {
+			var input any
+			_ = json.Unmarshal(p.payload["input"], &input)
+			session = codexSession(map[string]any{"model": p.native, "input": input})
+		}
+	}
+	p.affinity = key + "\x00" + session
 }
 
 // inferenceRequestMax bounds one inference request body. It matches the
@@ -250,10 +285,11 @@ func billingPool(accounts []storedAccount) []storedAccount {
 
 // inferenceAccountPool returns the one provider channel that advertises the
 // public model, its native model ID and the accounts that serve it.
-func (s *server) inferenceAccountPool(ctx context.Context, model string) (string, string, []storedAccount, *inferenceError) {
+func (s *server) inferenceAccountPool(ctx context.Context, model string) (*preparedInference, *inferenceError) {
 	state := s.store.snapshot()
 	byProvider := map[string][]storedAccount{}
 	natives := map[string]string{}
+	limits := map[string]int{}
 	failed := false
 	for _, a := range state.Accounts {
 		channel := a.Provider
@@ -269,25 +305,39 @@ func (s *server) inferenceAccountPool(ctx context.Context, model string) (string
 			failed = true
 			continue
 		}
-		if slices.ContainsFunc(catalog, func(m Model) bool { return m.ID == native }) {
+		if index := slices.IndexFunc(catalog, func(m Model) bool { return m.ID == native }); index >= 0 {
+			limits[a.ID] = catalog[index].MaxOutput
 			byProvider[channel] = append(byProvider[channel], a)
 			natives[channel] = native
 		}
 	}
 	if len(byProvider) > 1 {
-		return "", "", nil, &inferenceError{status: 400, message: "This model ID is advertised by more than one provider. Set a unique public alias and use that alias."}
+		return nil, &inferenceError{status: 400, message: "This model ID is advertised by more than one provider. Set a unique public alias and use that alias."}
 	}
 	if len(byProvider) == 0 {
 		if failed {
-			return "", "", nil, &inferenceError{status: 502, message: "Provider catalogs unavailable; cannot select an account"}
+			return nil, &inferenceError{status: 502, message: "Provider catalogs unavailable; cannot select an account"}
 		}
-		return "", "", nil, &inferenceError{status: 404, message: "No enabled account advertises this public model. Check disabled models and public aliases."}
+		return nil, &inferenceError{status: 404, message: "No enabled account advertises this public model. Check disabled models and public aliases."}
 	}
 	var channel string
 	for c := range byProvider {
 		channel = c
 	}
-	return channel, natives[channel], byProvider[channel], nil
+	return newInferencePool(channel, natives[channel], byProvider[channel], limits), nil
+}
+
+func newInferencePool(channel, native string, accounts []storedAccount, limits map[string]int) *preparedInference {
+	p := &preparedInference{provider: channel, native: native, accounts: billingPool(accounts), upstream: responsesProtocol}
+	if channel == "claude" {
+		p.upstream = messagesProtocol
+	}
+	for _, a := range p.accounts {
+		if limit := limits[a.ID]; limit > 0 && (p.maxOutput == 0 || limit < p.maxOutput) {
+			p.maxOutput = limit
+		}
+	}
+	return p
 }
 
 // inferenceNativeModel resolves a public model to the channel's native ID. It
@@ -317,7 +367,7 @@ func (p *preparedInference) encodeUpstreamRequest(clientPayload map[string]any) 
 	payload := clientPayload
 	if p.client != p.upstream {
 		var err error
-		payload, err = adaptInferenceRequest(clientPayload, p.client, p.upstream)
+		payload, err = p.adaptRequest(clientPayload)
 		if err != nil {
 			return invalidRequest(err)
 		}
@@ -325,19 +375,30 @@ func (p *preparedInference) encodeUpstreamRequest(clientPayload map[string]any) 
 		return invalidRequest(err)
 	}
 	payload["model"] = p.native
+	if err := p.clampOutput(payload); err != nil {
+		return invalidRequest(err)
+	}
 	var err error
 	p.fast, err = inferenceFastMode(payload, p.upstream)
 	if err != nil {
 		return invalidRequest(err)
 	}
 	p.speed = requestedSpeed(payload, p.upstream)
-	if p.accounts[0].AuthMode == "codex" {
+	if p.accounts[0].AuthMode == "codex" && !p.compact && !p.count {
 		if ierr := p.applyCodexRequestRules(payload, clientPayload); ierr != nil {
 			return ierr
 		}
 	}
-	if p.client == messagesProtocol && p.upstream != messagesProtocol && object(clientPayload["metadata"])["user_id"] != nil {
-		p.ignoredParameters = append(p.ignoredParameters, "metadata.user_id")
+	return p.marshalPayload(payload)
+}
+
+func (p *preparedInference) marshalPayload(payload map[string]any) *inferenceError {
+	if p.count {
+		p.filterCountPayload(payload)
+	}
+	if p.compact || p.count {
+		delete(payload, "stream")
+		delete(payload, "store")
 	}
 	if p.upstream == responsesProtocol {
 		if text, ok := payload["input"].(string); ok {
@@ -358,8 +419,8 @@ func (p *preparedInference) applyCodexRequestRules(payload, clientPayload map[st
 	if value := payload["store"]; value != nil && value != false {
 		return &inferenceError{status: 400, message: "Codex does not support stored responses. Set store to false."}
 	}
-	var err error
-	p.ignoredParameters, err = normalizeCodexParameters(payload, clientPayload, p.client)
+	ignored, err := normalizeCodexParameters(payload, clientPayload, p.client)
+	p.ignoredParameters = append(p.ignoredParameters, ignored...)
 	if err != nil {
 		return invalidRequest(err)
 	}
@@ -602,7 +663,7 @@ func checkRequestReasoningTargets(r protocolRequest, target wireProtocol) error 
 func encodeMessagesRequest(r protocolRequest, out map[string]any) error {
 	limit := r.maxTokens
 	if limit == nil {
-		limit = 4096
+		limit = json.Number("4096")
 	}
 	out["max_tokens"] = limit
 	if system := encodeBlocks(r.system, messagesProtocol, "system"); len(system) > 0 {
@@ -642,9 +703,7 @@ func encodeClaudeEffort(effort string, out map[string]any) error {
 func encodeResponsesRequest(r protocolRequest, out map[string]any, target wireProtocol) error {
 	out["store"] = false
 	out["include"] = []any{"reasoning.encrypted_content"}
-	if r.stop != nil {
-		return unsupported("stop sequences")
-	}
+
 	if r.maxTokens != nil {
 		out["max_output_tokens"] = r.maxTokens
 	}
@@ -879,14 +938,27 @@ func validateRequestOptions(p map[string]any, source wireProtocol) error {
 			return err
 		}
 	}
-	if err := validateRequestDefaults(p); err != nil {
-		return err
+	return validateOutputOptions(p)
+}
+
+func validateOutputOptions(p map[string]any) error {
+	if p["background"] != nil && p["background"] != false {
+		return unsupported("background")
 	}
-	if err := validateRequestText(p["text"]); err != nil {
-		return err
+	if p["modalities"] != nil {
+		a := list(p["modalities"])
+		if len(a) != 1 || a[0] != "text" {
+			return unsupported("modalities")
+		}
 	}
-	if p["response_format"] != nil {
-		return plainTextFormat(p["response_format"])
+	if p["n"] != nil && !defaultProtocolNumber(p["n"], 1) {
+		return unsupported("n")
+	}
+	if value := p["text"]; value != nil {
+		if object(value) == nil {
+			return unsupported("text")
+		}
+		return fields(object(value), "")
 	}
 	return nil
 }
@@ -916,9 +988,6 @@ func validateRequestMetadata(value any, source wireProtocol) error {
 		return unsupported("metadata")
 	}
 	if source != messagesProtocol {
-		if len(m) != 0 {
-			return unsupported("metadata")
-		}
 		return nil
 	}
 	for field := range m {
@@ -930,55 +999,6 @@ func validateRequestMetadata(value any, source wireProtocol) error {
 		if _, ok := value.(string); !ok {
 			return unsupported("metadata.user_id")
 		}
-	}
-	return nil
-}
-
-// validateRequestDefaults accepts options only at the value that matches
-// what the provider does without them.
-func validateRequestDefaults(p map[string]any) error {
-	for _, option := range []struct {
-		field string
-		want  any
-	}{{"truncation", "disabled"}, {"background", false}, {"logprobs", false}, {"verbosity", "medium"}} {
-		if v := p[option.field]; v != nil && v != option.want {
-			return unsupported(option.field)
-		}
-	}
-	if p["modalities"] != nil {
-		a, ok := p["modalities"].([]any)
-		if !ok || len(a) != 1 || a[0] != "text" {
-			return unsupported("modalities")
-		}
-	}
-	for _, field := range []string{"n", "frequency_penalty", "presence_penalty", "top_logprobs"} {
-		want := int64(0)
-		if field == "n" {
-			want = 1
-		}
-		if v := p[field]; v != nil && !defaultProtocolNumber(v, want) {
-			return unsupported(field)
-		}
-	}
-	return nil
-}
-
-func validateRequestText(value any) error {
-	if value == nil {
-		return nil
-	}
-	o := object(value)
-	if o == nil {
-		return unsupported("text")
-	}
-	if err := fields(o, "format verbosity"); err != nil {
-		return err
-	}
-	if v := o["verbosity"]; v != nil && v != "medium" {
-		return unsupported("text.verbosity")
-	}
-	if o["format"] != nil {
-		return plainTextFormat(o["format"])
 	}
 	return nil
 }
@@ -1191,9 +1211,6 @@ func parseMessagesLimits(p map[string]any, r *protocolRequest) error {
 	}
 	r.maxTokens = p["max_tokens"]
 	if p["max_completion_tokens"] != nil {
-		if r.maxTokens != nil {
-			return errors.New("Use one max token field")
-		}
 		r.maxTokens = p["max_completion_tokens"]
 	}
 	r.stop = p["stop_sequences"]
@@ -1355,7 +1372,7 @@ func parseClaudeThinking(value, maxTokens any) (string, error) {
 	if err := fields(o, "type budget_tokens display"); err != nil {
 		return "", err
 	}
-	if display := o["display"]; display != nil && display != "summarized" {
+	if display := o["display"]; display != nil && display != "summarized" && display != "omitted" {
 		return "", unsupported("thinking.display")
 	}
 	switch str(o["type"]) {
@@ -1406,7 +1423,7 @@ func parseClaudeOutputConfig(value any, r *protocolRequest) error {
 		return unsupported("output_config.effort")
 	}
 	if r.effort == "none" {
-		return unsupported("effort with disabled thinking")
+		return nil
 	}
 	r.effort = effort
 	return nil
@@ -1478,8 +1495,10 @@ func validateClaudeToolOptions(t map[string]any) error {
 	if t["type"] != nil && t["type"] != "custom" {
 		return unsupported("server tool type")
 	}
-	if t["defer_loading"] != nil && t["defer_loading"] != false {
-		return unsupported("deferred tool loading")
+	if t["defer_loading"] != nil {
+		if _, ok := t["defer_loading"].(bool); !ok {
+			return unsupported("tool.defer_loading")
+		}
 	}
 	if t["allowed_callers"] != nil {
 		callers, ok := t["allowed_callers"].([]any)
@@ -1719,20 +1738,6 @@ func validateDirectCaller(value any) error {
 	return nil
 }
 
-func plainTextFormat(value any) error {
-	f := object(value)
-	if f == nil {
-		return unsupported("text format")
-	}
-	if err := fields(f, "type"); err != nil {
-		return err
-	}
-	if str(f["type"]) != "text" {
-		return unsupported("text format " + str(f["type"]))
-	}
-	return nil
-}
-
 func validToolBlock(b protocolBlock) error {
 	if b.id == "" || b.name == "" || !json.Valid([]byte(b.arguments)) {
 		return errors.New("Tool calls need an ID, a name, and valid JSON arguments")
@@ -1923,6 +1928,14 @@ func parseRequestToolResult(b map[string]any, source wireProtocol) (protocolBloc
 	if value := b["is_error"]; value != nil {
 		if _, ok := value.(bool); !ok {
 			return protocolBlock{}, unsupported("tool_result.is_error")
+		}
+	}
+	// All deferred definitions were sent up front. Preserve the tool names
+	// returned by Claude Code's search as text in the corresponding result.
+	for i, value := range list(b["content"]) {
+		part := object(value)
+		if source == messagesProtocol && part["type"] == "tool_reference" && str(part["tool_name"]) != "" {
+			list(b["content"])[i] = map[string]any{"type": "text", "text": "Available tool: " + str(part["tool_name"])}
 		}
 	}
 	content, err := parseBlocks(b["content"], source)

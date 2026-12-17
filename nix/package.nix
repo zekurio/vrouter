@@ -66,7 +66,7 @@ buildGo126Module {
       ../web/embed.go
     ];
   };
-  vendorHash = "sha256-dWVnNb+rH15FqfvLDqw+gjviQfipXFvdADh9Jg0tohI=";
+  vendorHash = "sha256-hWvXbXVSWGerDjCwOD3ThVcH3VhLAebPQRjb7/HS5y4=";
   subPackages = [ "cmd/vrouter" ];
   env.CGO_ENABLED = 0;
   preBuild = ''
