@@ -31,7 +31,8 @@ type Config struct {
 	WindowSkipPlans string
 	// PriceCatalog is where list prices come from: empty for models.dev, off
 	// for the built-in prices alone, or the URL of a catalog in its format.
-	PriceCatalog string
+	PriceCatalog   string
+	StickySessions bool
 }
 
 // Model is a model offered through the gateway.
@@ -126,6 +127,7 @@ type server struct {
 	windowsDone chan struct{}
 	resetMu     sync.Mutex
 	sequence    atomic.Uint64
+	responses   responseCache
 	// background runs work no request waits for, such as price and catalog
 	// refreshes. Close cancels it and waits for the work to end.
 	background     context.Context //nolint:containedctx // lifetime of the server's background work
@@ -191,6 +193,7 @@ func New(cfg Config, assets fs.FS) (http.Handler, error) {
 	s.handler = s.routes(assets)
 	s.background, s.stopBackground = context.WithCancel(context.Background())
 	watch := s.loadStoredPrices(s.background, priceSource)
+	s.runBackground(s.expireResponses)
 	s.runBackground(func(ctx context.Context) { s.watchPrices(ctx, watch) })
 	if cfg.StartWindows {
 		var ctx context.Context
@@ -287,9 +290,7 @@ func (s *server) routes(assets fs.FS) http.Handler {
 		writeJSON(w, 404, map[string]string{"error": "Unknown management endpoint"})
 	})
 	mux.Handle("/v1/", http.HandlerFunc(s.serveInference))
-	mux.HandleFunc("/v1beta/", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 404, map[string]string{"error": "This protocol is not supported by vrouter"})
-	})
+	mux.HandleFunc("/v1beta/", s.serveInference)
 	mux.HandleFunc("/", staticHandler(assets))
 	return mux
 }

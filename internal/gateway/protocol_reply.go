@@ -16,10 +16,12 @@ type replyBlock struct {
 	done                              bool
 	nativeProvider, signature, opaque string
 	native                            map[string]any
+	tool                              toolIdentity
 }
 type protocolReply struct {
 	id, model, status, stop string
 	blocks                  []*replyBlock
+	tools                   map[string]toolIdentity
 	usage                   map[string]any
 	errorBody               any
 	raw                     map[string]any
@@ -55,7 +57,17 @@ func (r *protocolReply) responseItem(b *replyBlock, done bool) map[string]any {
 	}
 	switch b.kind {
 	case "tool":
-		return map[string]any{"type": "function_call", "id": b.id, "call_id": b.callID, "name": b.name, "arguments": b.text, "status": status}
+		item := map[string]any{"type": "function_call", "id": b.id, "call_id": b.callID, "name": b.name, "arguments": b.text, "status": status}
+		if b.tool.namespace != "" {
+			item["namespace"] = b.tool.namespace
+			item["name"] = b.tool.name
+		}
+		if b.tool.custom {
+			item["type"] = "custom_tool_call"
+			item["input"] = str(objectFromJSON(b.text)["input"])
+			delete(item, "arguments")
+		}
+		return item
 	case "reasoning":
 		item := map[string]any{"type": "reasoning", "id": b.id, "summary": []any{map[string]any{"type": "summary_text", "text": b.text}}}
 		if b.opaque != "" {
@@ -106,6 +118,8 @@ func (r *protocolReply) counts() (int64, int64, int64, int64, int64) {
 func (r *protocolReply) wireUsage(protocol wireProtocol) map[string]any {
 	in, out, cache, write, reasoning := r.counts()
 	switch protocol {
+	case geminiProtocol:
+		return map[string]any{"promptTokenCount": in, "candidatesTokenCount": out, "totalTokenCount": in + out, "cachedContentTokenCount": cache, "thoughtsTokenCount": reasoning}
 	case responsesProtocol:
 		return map[string]any{"input_tokens": in, "output_tokens": out, "total_tokens": in + out, "input_tokens_details": map[string]any{"cached_tokens": cache}, "output_tokens_details": map[string]any{"reasoning_tokens": reasoning}}
 	case messagesProtocol:
@@ -145,6 +159,12 @@ func (r *protocolReply) finishReason(protocol wireProtocol) string {
 
 func (r *protocolReply) encode(protocol wireProtocol) map[string]any {
 	switch protocol {
+	case geminiProtocol:
+		parts := make([]any, 0, len(r.blocks))
+		for _, b := range r.blocks {
+			parts = append(parts, geminiPart(b, b.text))
+		}
+		return r.gemini(parts, true)
 	case responsesProtocol:
 		return r.encodeResponses()
 	case messagesProtocol:
@@ -242,7 +262,7 @@ func (e *protocolEmitter) event(name string, body any) error {
 		return err
 	}
 	frame := "data: " + string(data) + "\n\n"
-	if e.protocol != chatProtocol {
+	if e.protocol != chatProtocol && e.protocol != geminiProtocol {
 		frame = "event: " + name + "\n" + frame
 	}
 	if _, err := fmt.Fprint(e.w, frame); err != nil {
@@ -279,6 +299,8 @@ func (e *protocolEmitter) begin() error {
 		e.reply.status = "in_progress"
 	}
 	switch e.protocol {
+	case geminiProtocol:
+		return nil
 	case responsesProtocol:
 		if err := e.event("response.created", map[string]any{"type": "response.created", "response": e.reply.encode(responsesProtocol)}); err != nil {
 			return err
@@ -300,27 +322,10 @@ func (e *protocolEmitter) start(b *replyBlock) error {
 		return err
 	}
 	switch e.protocol {
+	case geminiProtocol:
+		return nil
 	case responsesProtocol:
-		item := e.reply.responseItem(b, false)
-		if b.kind == "reasoning" {
-			item["summary"] = []any{}
-		} else if b.kind != "tool" {
-			item["content"] = []any{}
-		}
-		if err := e.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": b.index, "item": item}); err != nil {
-			return err
-		}
-		if b.kind == "tool" {
-			return nil
-		}
-		if b.kind == "reasoning" {
-			return e.event("response.reasoning_summary_part.added", map[string]any{"type": "response.reasoning_summary_part.added", "item_id": b.id, "output_index": b.index, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": ""}})
-		}
-		part := map[string]any{"type": "output_text", "text": "", "annotations": []any{}}
-		if b.kind == "refusal" {
-			part = map[string]any{"type": "refusal", "refusal": ""}
-		}
-		return e.event("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": b.id, "output_index": b.index, "content_index": 0, "part": part})
+		return e.startResponses(b)
 	case messagesProtocol:
 		block := map[string]any{"type": "text", "text": ""}
 		if b.kind == "tool" {
@@ -338,6 +343,29 @@ func (e *protocolEmitter) start(b *replyBlock) error {
 		}
 		return nil
 	}
+}
+
+func (e *protocolEmitter) startResponses(b *replyBlock) error {
+	item := e.reply.responseItem(b, false)
+	if b.kind == "reasoning" {
+		item["summary"] = []any{}
+	} else if b.kind != "tool" {
+		item["content"] = []any{}
+	}
+	if err := e.event("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": b.index, "item": item}); err != nil {
+		return err
+	}
+	if b.kind == "tool" {
+		return nil
+	}
+	if b.kind == "reasoning" {
+		return e.event("response.reasoning_summary_part.added", map[string]any{"type": "response.reasoning_summary_part.added", "item_id": b.id, "output_index": b.index, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": ""}})
+	}
+	part := map[string]any{"type": "output_text", "text": "", "annotations": []any{}}
+	if b.kind == "refusal" {
+		part = map[string]any{"type": "refusal", "refusal": ""}
+	}
+	return e.event("response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": b.id, "output_index": b.index, "content_index": 0, "part": part})
 }
 
 func (e *protocolEmitter) toolIndex(b *replyBlock) int {
@@ -358,25 +386,13 @@ func (e *protocolEmitter) delta(b *replyBlock, delta string) error {
 		return nil
 	}
 	switch e.protocol {
+	case geminiProtocol:
+		if b.kind == "tool" || b.kind == "reasoning" {
+			return nil
+		}
+		return e.event("", e.reply.gemini([]any{geminiPart(b, delta)}, false))
 	case responsesProtocol:
-		name := "response.output_text.delta"
-		field := "content_index"
-		if b.kind == "tool" {
-			name = "response.function_call_arguments.delta"
-			field = ""
-		}
-		if b.kind == "reasoning" {
-			name = "response.reasoning_summary_text.delta"
-			field = "summary_index"
-		}
-		if b.kind == "refusal" {
-			name = "response.refusal.delta"
-		}
-		body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, "delta": delta}
-		if field != "" {
-			body[field] = 0
-		}
-		return e.event(name, body)
+		return e.deltaResponses(b, delta)
 	case messagesProtocol:
 		d := map[string]any{"type": "text_delta", "text": delta}
 		if b.kind == "tool" {
@@ -403,6 +419,30 @@ func (e *protocolEmitter) delta(b *replyBlock, delta string) error {
 	}
 }
 
+func (e *protocolEmitter) deltaResponses(b *replyBlock, delta string) error {
+	if b.tool.custom {
+		return nil
+	}
+	name := "response.output_text.delta"
+	field := "content_index"
+	if b.kind == "tool" {
+		name = "response.function_call_arguments.delta"
+		field = ""
+	}
+	if b.kind == "reasoning" {
+		name = "response.reasoning_summary_text.delta"
+		field = "summary_index"
+	}
+	if b.kind == "refusal" {
+		name = "response.refusal.delta"
+	}
+	body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, "delta": delta}
+	if field != "" {
+		body[field] = 0
+	}
+	return e.event(name, body)
+}
+
 func (e *protocolEmitter) stop(b *replyBlock) error {
 	if b.done {
 		return nil
@@ -412,6 +452,11 @@ func (e *protocolEmitter) stop(b *replyBlock) error {
 	}
 	b.done = true
 	switch e.protocol {
+	case geminiProtocol:
+		if b.kind == "tool" || b.kind == "reasoning" {
+			return e.event("", e.reply.gemini([]any{geminiPart(b, b.text)}, false))
+		}
+		return nil
 	case responsesProtocol:
 		return e.stopResponses(b)
 	case messagesProtocol:
@@ -439,6 +484,16 @@ func (e *protocolEmitter) stopResponses(b *replyBlock) error {
 	}
 	if b.kind == "refusal" {
 		name, value = "response.refusal.done", "refusal"
+	}
+	if b.tool.custom {
+		input := str(objectFromJSON(b.text)["input"])
+		if err := e.event("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "item_id": b.id, "output_index": b.index, "delta": input}); err != nil {
+			return err
+		}
+		if err := e.event("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "item_id": b.id, "output_index": b.index, "input": input}); err != nil {
+			return err
+		}
+		return e.event("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": b.index, "item": e.reply.responseItem(b, true)})
 	}
 	body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, value: b.text}
 	if field != "" {
@@ -469,6 +524,8 @@ func (e *protocolEmitter) finish() error {
 		}
 	}
 	switch e.protocol {
+	case geminiProtocol:
+		return e.event("", e.reply.gemini([]any{}, true))
 	case responsesProtocol:
 		name := "response.completed"
 		if e.reply.status == "incomplete" {
@@ -559,6 +616,7 @@ func (s *replySink) start(key, kind, id, callID, name string) (*replyBlock, erro
 		}
 	}
 	b := &replyBlock{key: key, kind: kind, id: id, callID: callID, name: name, index: len(s.reply.blocks)}
+	b.tool = s.reply.tools[name]
 	if err := s.begin(); err != nil {
 		return nil, err
 	}

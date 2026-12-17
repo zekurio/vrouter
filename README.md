@@ -1,6 +1,6 @@
 # vrouter
 
-A Go model gateway with a SolidJS management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI and Anthropic compatible endpoints. One admin key opens the dashboard.
+A Go model gateway with a SolidJS management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI, Anthropic, and Gemini compatible endpoints. One admin key opens the dashboard.
 
 ## Quick start
 
@@ -32,6 +32,7 @@ vrouter does not load `.env` files. Export variables or set them in your service
 | `VROUTER_ADMIN_KEY_FILE` | A file that holds the admin key, in place of `VROUTER_ADMIN_KEY` |
 | `VROUTER_PUBLIC_URL` | The origin people open, such as `https://vrouter.example.com`. Set it behind a reverse proxy. Unset, vrouter trusts the origin each browser names |
 | `VROUTER_DATA_DIR` | Persistent state, default `$XDG_STATE_HOME/vrouter` or `~/.local/state/vrouter` |
+| `VROUTER_STICKY_SESSIONS` | Set to `1` to prefer the same account for each client session. Unset, requests rotate |
 | `VROUTER_WINDOW_SKIP_PLANS` | Plans that never get an automatic 5-hour window trigger, default `codex:pro*` |
 | `VROUTER_PRICE_CATALOG` | Where the Usage page's list prices come from. Empty reads [models.dev](https://models.dev), `off` uses only the prices built into vrouter, and any other value is the URL of a catalog in the models.dev format |
 
@@ -46,6 +47,8 @@ Sign-in has no attempt limit, so use a long random key. vrouter refuses one shor
 ## Accounts and routing
 
 Every account serves every client key. Requests rotate across the accounts of a provider pool. An account that just failed moves to the back of the order for 30 seconds, or for as long as its rate limit's `Retry-After` asks, up to five minutes. An account fails on its own with a rate limit, refused credentials, a provider outage or overload, or a dropped connection. When a provider refuses an access token that has not expired yet, vrouter refreshes it before the account's next request.
+
+With `VROUTER_STICKY_SESSIONS=1`, the client key and session ID select a starting account among eligible accounts. A failed account still goes to the back of the order. The preferred account can change when the eligible pool changes. Send a stable `X-Session-Id` or `prompt_cache_key` to keep the preference across conversation compaction. Without one, vrouter uses the provider session or the start of the conversation.
 
 vrouter keeps each account's model catalog for a minute and then reloads it in the background. When a provider fails to list its models, the last list it sent keeps serving for up to six hours, unless the provider refused the account's credentials. A failed token refresh is retried after 30 seconds, and the old token serves until it expires.
 
@@ -79,7 +82,7 @@ Put vrouter behind an HTTPS reverse proxy and set `VROUTER_PUBLIC_URL` to the ad
 
 ### Dashboard access
 
-vrouter handles sign-in itself, so the reverse proxy needs no authentication of its own. Route everything to vrouter. `/v1/*` requests need a vrouter API key, and `/api` routes need the admin key or the dashboard's cookie.
+vrouter handles sign-in itself, so the reverse proxy needs no authentication of its own. Route everything to vrouter. `/v1/*` and `/v1beta/*` requests need a vrouter API key, and `/api` routes need the admin key or the dashboard's cookie.
 
 The session cookie is HTTP-only and `SameSite=Strict`. It is `Secure` when the public URL uses `https`. vrouter refuses management writes whose `Origin` is not the public URL.
 
@@ -155,7 +158,7 @@ Prices come from [models.dev](https://models.dev). vrouter downloads its catalog
 
 vrouter keeps running totals for each five-minute period by provider, model, key, and speed tier, and retains them permanently. Days and hours on the page follow the browser's time zone.
 
-The Requests view lists the latest 1,000 requests with their timing, model, key, account, outcome, HTTP status, and token counts. Streamed requests show the time to first output. Requests that were cut short say why: the output limit, a content filter, the provider stopping, the client disconnecting, the provider stream dropping, or a process restart. Older requests leave the list but stay in the totals. Prompts, completions, and credentials are never stored. A failed request keeps a short error summary after the same redaction applied to the error the client receives. A request left running after a process restart is recorded as cut short, with unknown token usage. A request refused before vrouter could read it whole, such as one over 32 MiB or one the client abandoned mid-upload, still counts toward its model when the model appears in the first 64 KiB of its body. A request without a usage report adds no tokens or cost, and a request on a model without a list price counts as unpriced.
+The Requests view lists the latest 1,000 requests with their timing, model, key, account, outcome, HTTP status, and token counts. Streamed requests show the time to first output. Requests that were cut short say why: the output limit, a content filter, the provider stopping, the client disconnecting, the provider stream dropping, or a process restart. Older requests leave the list but stay in the totals. Usage records never include prompts, completions, or credentials. Responses continuations can keep conversation items in memory as described below. A failed request keeps a short error summary after the same redaction applied to the error the client receives. A request left running after a process restart is recorded as cut short, with unknown token usage. A request refused before vrouter could read it whole, such as one over 32 MiB or one the client abandoned mid-upload, still counts toward its model when the model appears in the first 64 KiB of its body. A request without a usage report adds no tokens or cost, and a request on a model without a list price counts as unpriced.
 
 Back up the entire data directory with the service stopped, including `usage.sqlite` and any `-wal`/`-shm` files. Copying only the live database file can miss committed WAL data.
 
@@ -163,13 +166,65 @@ Back up the entire data directory with the service stopped, including `usage.sql
 
 OpenAI-compatible clients use `https://your-host/v1` as the base URL. Anthropic clients that append `/v1/messages` use `https://your-host`. In Delta, select Responses and use the base URL with `/v1`.
 
-vrouter serves `/v1/models`, `/v1/responses`, `/v1/messages`, `/v1/chat/completions`, `/v1/images/generations`, and `/v1/images/edits`. `/v1beta` is unsupported.
+Send a vrouter client key in `Authorization: Bearer <key>` or `X-Api-Key`. Browser clients may use cross-origin requests on inference routes. Preflight needs no key. Management routes and dashboard cookies are separate.
+
+| Client API | Endpoints |
+| --- | --- |
+| Models | `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models?client_version=…` for the Codex catalog |
+| OpenAI | `POST /v1/chat/completions`, HTTP POST or WebSocket at `/v1/responses`, `POST /v1/responses/compact` for OpenAI and Codex models |
+| Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
+| Gemini | `GET /v1beta/models`, `GET /v1beta/models/{id}`, `POST /v1beta/models/{id}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` |
+| Images | `POST /v1/images/generations`, `POST /v1/images/edits` |
+
+Gemini clients can also send `X-Goog-Api-Key` or `?key=` on `/v1beta`. Prefer the header because URLs can appear in proxy logs. Conflicting credentials fail. Use a public model ID from vrouter. Gemini requests run on the same Claude and OpenAI accounts as other protocols. Text, inline images, function declarations, calls and results, a single candidate, and SSE streaming are supported. Google-hosted content, custom safety settings, and audio or video generation are unavailable.
+
+Token counting uses the provider's counting endpoint on Claude and OpenAI API-key accounts. For Codex subscriptions the gateway estimates one token per four bytes of serialized input, instructions and tools and sets `X-Vrouter-Token-Estimate: true`. Images and non-English text can make that estimate inaccurate. Counting never spends a usage reset.
 
 `/v1/models` answers in OpenAI's and Anthropic's list formats at once, so Claude Code's gateway model discovery (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`) reads it too. Each row has `id` and `display_name` from the provider's catalog. When the catalog has them, it also has `description`, `created` and `created_at`, `context_window` and `max_input_tokens`, `max_output_tokens` and `max_tokens`, `input_modalities`, and the reasoning efforts in `supported_reasoning_levels` and `default_reasoning_level`. Claude rows also carry Anthropic's `capabilities` tree unchanged. As in Anthropic's API, `max_tokens` is the output limit, not the context size.
 
-The model ID picks the provider and the endpoint picks the client protocol. When they differ, vrouter converts text, images, tools, tool results, and streaming events to the provider's format. It returns HTTP 400 for anything it cannot convert.
+The model ID picks the provider and the endpoint picks the client protocol. When they differ, vrouter converts text, images, tools, tool results, and streaming events to the provider's format. It maps JSON schemas, tool choices, and compatible reasoning options. Chat accepts nested and flat function definitions. Codex tool namespaces are restored on replies. Freeform custom tools travel as a function with a single string input. The gateway cannot enforce a custom tool grammar.
+
+On translated requests, vrouter reports omitted options in `X-Vrouter-Ignored-Parameters`. Examples include client metadata, deferred tool loading, unsupported hosted tools such as web search, and stop sequences when the target is Responses. Claude receives Chat stop sequences. Claude requires declared keys for structured output, so a request for an arbitrary JSON object becomes a prompt instruction and appears in the same header. Malformed tool calls, inaccessible conversation state, unsupported content, and incompatible speed tiers still fail.
 
 vrouter never moves a request from a subscription account to a paid API-key account.
+
+### CLI setup
+
+Use a client key in `VROUTER_API_KEY` and replace `MODEL_ID` with a public model ID. Claude Code uses the origin. Antigravity CLI can use the gateway directly without importing a Google login.
+
+```sh
+export ANTHROPIC_BASE_URL=http://localhost:8080
+export ANTHROPIC_AUTH_TOKEN="$VROUTER_API_KEY"
+claude --model MODEL_ID
+
+export AGY_LLM_GATEWAY_URL=http://localhost:8080
+export AGY_LLM_GATEWAY_API_KEY="$VROUTER_API_KEY"
+agy --model MODEL_ID
+```
+
+Set `AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai` to use Chat Completions instead of Gemini. For a client that makes requests from a remote server, use an HTTPS address that server can reach.
+
+For Codex, add a provider in `~/.codex/config.toml`. Keep top-level settings above the first table.
+
+```toml
+model_provider = "vrouter"
+model = "MODEL_ID"
+
+[model_providers.vrouter]
+name = "vrouter"
+base_url = "http://localhost:8080/v1"
+env_key = "VROUTER_API_KEY"
+wire_api = "responses"
+supports_websockets = true
+```
+
+Some Codex versions use bundled metadata for custom providers. If Codex warns that the model is missing, save the gateway catalog and point the top-level `model_catalog_json` setting at its absolute path. Refresh the file after changing models or aliases.
+
+```sh
+curl -fsS -H "Authorization: Bearer $VROUTER_API_KEY" \
+  'http://localhost:8080/v1/models?client_version=0.178.0' \
+  -o "$HOME/.codex/vrouter-models.json"
+```
 
 ### Pi with Claude subscriptions
 
@@ -210,13 +265,19 @@ Codex subscription accounts accept an output token cap. vrouter converts Message
 
 Codex rejects `temperature` and `top_p`. vrouter validates them, drops them for Codex, and lists them in the `X-Vrouter-Ignored-Parameters` response header. Other accounts keep their sampling settings.
 
-Stored Responses are unsupported. Set `store` to `false`.
+A model suffix such as `MODEL_ID(high)` supplies a reasoning effort when the request has none. Explicit settings take precedence. If the catalog gives an output limit, vrouter clamps a larger cap to the smallest advertised limit in the selected billing pool and reports the upstream field in `X-Vrouter-Clamped-Parameters`.
 
 Messages `metadata.user_id` has no equivalent on the other side. vrouter drops it and lists it in the same header.
 
 Claude caches a prompt only when the request asks for it. vrouter asks for automatic caching on every Responses or Chat request it converts for Claude. Messages requests keep their own `cache_control`.
 
 Responses and Chat clients may send `prompt_cache_key`. vrouter forwards it to Codex and drops it for Claude. A Codex subscription picks the cache from a `session-id` header instead, so vrouter sends the key there too. When a request has no key, vrouter derives one from the model, the instructions and the first user message, so every turn of a conversation shares it.
+
+### Responses continuations
+
+For HTTP, send `store: true` on each Responses turn you want to resume. Pass the returned ID as `previous_response_id` with the next input. vrouter keeps the input and completed output items in memory for up to 30 minutes, with a shared limit of 256 entries and 64 MiB. It sends `store: false` upstream. Instructions and tool definitions must be sent again. Only the same client key, provider, billing mode, and native model can resume the response. After eviction, restart, or a history larger than 32 MiB, resend the conversation or compact it.
+
+WebSocket clients send sequential `response.create` events. Each connection remembers its latest completed turn even with `store: false` and closes after 30 minutes idle. A `generate: false` warmup prepares the input locally without sending a generation. Reconnects need shared history or the full input. Compaction uses the upstream Responses compaction endpoint and requires a non-streaming request.
 
 ### Fast mode
 
@@ -247,7 +308,7 @@ The effort is a hint, not a thinking token limit, and the output token cap still
 
 Conversion accepts cache hints and direct tool-call defaults. A failed tool result keeps its content and call ID and gains an error marker.
 
-Clients must replay the complete assistant output when they send tool results. To keep signed reasoning intact across protocols, vrouter carries provider state in Responses `encrypted_content`, Messages `signature`, or the Chat extension `vrouter_reasoning`. The wrapper is base64. Send it back unchanged and stay on the same provider. Chat clients that drop `vrouter_reasoning` break reasoning with tool calls.
+Unless you use a Responses continuation, replay the complete assistant output when you send tool results. To keep signed reasoning intact across protocols, vrouter carries provider state in Responses `encrypted_content`, Messages `signature`, or the Chat extension `vrouter_reasoning`. The wrapper is base64. Send it back unchanged and stay on the same provider. Chat clients that drop `vrouter_reasoning` break reasoning with tool calls.
 
 ### Images
 

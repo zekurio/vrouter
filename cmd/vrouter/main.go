@@ -27,6 +27,7 @@ func main() {
 		DataDir:         os.Getenv("VROUTER_DATA_DIR"),
 		PublicURL:       os.Getenv("VROUTER_PUBLIC_URL"),
 		StartWindows:    true,
+		StickySessions:  os.Getenv("VROUTER_STICKY_SESSIONS") == "1",
 		WindowSkipPlans: os.Getenv("VROUTER_WINDOW_SKIP_PLANS"),
 		PriceCatalog:    os.Getenv("VROUTER_PRICE_CATALOG"),
 	}
