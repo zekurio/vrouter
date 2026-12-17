@@ -290,7 +290,9 @@ func (s *server) routes(assets fs.FS) http.Handler {
 		writeJSON(w, 404, map[string]string{"error": "Unknown management endpoint"})
 	})
 	mux.Handle("/v1/", http.HandlerFunc(s.serveInference))
-	mux.HandleFunc("/v1beta/", s.serveInference)
+	mux.HandleFunc("/v1beta/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, 404, map[string]string{"error": "This protocol is not supported by vrouter"})
+	})
 	mux.HandleFunc("/", staticHandler(assets))
 	return mux
 }

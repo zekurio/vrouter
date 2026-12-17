@@ -34,9 +34,6 @@ func inferenceProtocol(path string) wireProtocol {
 	case "/v1/chat/completions":
 		return chatProtocol
 	}
-	if _, op := geminiPath(path); op != "" {
-		return geminiProtocol
-	}
 	return ""
 }
 
@@ -179,8 +176,7 @@ func (s *server) prepareInference(w http.ResponseWriter, r *http.Request, attemp
 	}
 	p.client, p.stream, p.upstreamStream = inferenceProtocol(r.URL.Path), stream, stream
 	p.compact = r.URL.Path == "/v1/responses/compact"
-	_, op := geminiPath(r.URL.Path)
-	p.count = r.URL.Path == "/v1/messages/count_tokens" || op == "countTokens"
+	p.count = r.URL.Path == "/v1/messages/count_tokens"
 	if p.compact && (stream || p.provider != "codex") {
 		return nil, invalidRequest(errors.New("Compaction requires a non-streaming Responses model"))
 	}
@@ -194,14 +190,7 @@ func (s *server) prepareInference(w http.ResponseWriter, r *http.Request, attemp
 			return nil, ierr
 		}
 	}
-	if p.client == geminiProtocol {
-		converted, err := p.geminiRequest(payload)
-		if err != nil {
-			return nil, invalidRequest(err)
-		}
-		payload = converted
-	}
-	applyEffort(payload, p.source(), effort)
+	applyEffort(payload, p.client, effort)
 	explicit := clientSession(r, payload)
 	if ierr := p.encodeUpstreamRequest(payload); ierr != nil {
 		return nil, ierr
@@ -267,9 +256,6 @@ func readInferencePayload(w http.ResponseWriter, r *http.Request) (map[string]an
 			return nil, model, false, incompleteBody()
 		}
 		return nil, model, false, &inferenceError{status: 400, message: "Expected a JSON inference request"}
-	}
-	if model, op := geminiPath(r.URL.Path); op != "" {
-		payload["model"], payload["stream"] = model, op == "streamGenerateContent"
 	}
 	model, ok := payload["model"].(string)
 	if !ok || model == "" {
@@ -379,7 +365,7 @@ func inferenceNativeModel(policy modelPolicy, channel, model string) (string, bo
 // provider and stores the final body in p.payload.
 func (p *preparedInference) encodeUpstreamRequest(clientPayload map[string]any) *inferenceError {
 	payload := clientPayload
-	if p.source() != p.upstream {
+	if p.client != p.upstream {
 		var err error
 		payload, err = p.adaptRequest(clientPayload)
 		if err != nil {
@@ -433,7 +419,7 @@ func (p *preparedInference) applyCodexRequestRules(payload, clientPayload map[st
 	if value := payload["store"]; value != nil && value != false {
 		return &inferenceError{status: 400, message: "Codex does not support stored responses. Set store to false."}
 	}
-	ignored, err := normalizeCodexParameters(payload, clientPayload, p.source())
+	ignored, err := normalizeCodexParameters(payload, clientPayload, p.client)
 	p.ignoredParameters = append(p.ignoredParameters, ignored...)
 	if err != nil {
 		return invalidRequest(err)
@@ -899,7 +885,7 @@ func protocolRequestFields(source wireProtocol) string {
 	switch source {
 	case responsesProtocol:
 		allowed += " input instructions max_output_tokens reasoning parallel_tool_calls store include text truncation background metadata service_tier prompt_cache_key"
-	case messagesProtocol, geminiProtocol:
+	case messagesProtocol:
 		allowed += " messages system max_tokens stop_sequences thinking output_config cache_control metadata service_tier speed"
 	case chatProtocol:
 		allowed += " messages max_tokens max_completion_tokens reasoning_effort parallel_tool_calls stop stream_options n logprobs top_logprobs response_format frequency_penalty presence_penalty service_tier store modalities verbosity prompt_cache_key"
@@ -1578,7 +1564,7 @@ func parseToolChoiceObject(choice any, source wireProtocol, r *protocolRequest) 
 		return unsupported("tool_choice")
 	}
 	switch source {
-	case messagesProtocol, geminiProtocol:
+	case messagesProtocol:
 		return parseClaudeToolChoice(c, r)
 	case chatProtocol:
 		if err := fields(c, "type function"); err != nil {

@@ -118,8 +118,6 @@ func (r *protocolReply) counts() (int64, int64, int64, int64, int64) {
 func (r *protocolReply) wireUsage(protocol wireProtocol) map[string]any {
 	in, out, cache, write, reasoning := r.counts()
 	switch protocol {
-	case geminiProtocol:
-		return map[string]any{"promptTokenCount": in, "candidatesTokenCount": out, "totalTokenCount": in + out, "cachedContentTokenCount": cache, "thoughtsTokenCount": reasoning}
 	case responsesProtocol:
 		return map[string]any{"input_tokens": in, "output_tokens": out, "total_tokens": in + out, "input_tokens_details": map[string]any{"cached_tokens": cache}, "output_tokens_details": map[string]any{"reasoning_tokens": reasoning}}
 	case messagesProtocol:
@@ -159,12 +157,6 @@ func (r *protocolReply) finishReason(protocol wireProtocol) string {
 
 func (r *protocolReply) encode(protocol wireProtocol) map[string]any {
 	switch protocol {
-	case geminiProtocol:
-		parts := make([]any, 0, len(r.blocks))
-		for _, b := range r.blocks {
-			parts = append(parts, geminiPart(b, b.text))
-		}
-		return r.gemini(parts, true)
 	case responsesProtocol:
 		return r.encodeResponses()
 	case messagesProtocol:
@@ -262,7 +254,7 @@ func (e *protocolEmitter) event(name string, body any) error {
 		return err
 	}
 	frame := "data: " + string(data) + "\n\n"
-	if e.protocol != chatProtocol && e.protocol != geminiProtocol {
+	if e.protocol != chatProtocol {
 		frame = "event: " + name + "\n" + frame
 	}
 	if _, err := fmt.Fprint(e.w, frame); err != nil {
@@ -299,8 +291,6 @@ func (e *protocolEmitter) begin() error {
 		e.reply.status = "in_progress"
 	}
 	switch e.protocol {
-	case geminiProtocol:
-		return nil
 	case responsesProtocol:
 		if err := e.event("response.created", map[string]any{"type": "response.created", "response": e.reply.encode(responsesProtocol)}); err != nil {
 			return err
@@ -322,8 +312,6 @@ func (e *protocolEmitter) start(b *replyBlock) error {
 		return err
 	}
 	switch e.protocol {
-	case geminiProtocol:
-		return nil
 	case responsesProtocol:
 		return e.startResponses(b)
 	case messagesProtocol:
@@ -386,11 +374,6 @@ func (e *protocolEmitter) delta(b *replyBlock, delta string) error {
 		return nil
 	}
 	switch e.protocol {
-	case geminiProtocol:
-		if b.kind == "tool" || b.kind == "reasoning" {
-			return nil
-		}
-		return e.event("", e.reply.gemini([]any{geminiPart(b, delta)}, false))
 	case responsesProtocol:
 		return e.deltaResponses(b, delta)
 	case messagesProtocol:
@@ -452,11 +435,6 @@ func (e *protocolEmitter) stop(b *replyBlock) error {
 	}
 	b.done = true
 	switch e.protocol {
-	case geminiProtocol:
-		if b.kind == "tool" || b.kind == "reasoning" {
-			return e.event("", e.reply.gemini([]any{geminiPart(b, b.text)}, false))
-		}
-		return nil
 	case responsesProtocol:
 		return e.stopResponses(b)
 	case messagesProtocol:
@@ -524,8 +502,6 @@ func (e *protocolEmitter) finish() error {
 		}
 	}
 	switch e.protocol {
-	case geminiProtocol:
-		return e.event("", e.reply.gemini([]any{}, true))
 	case responsesProtocol:
 		name := "response.completed"
 		if e.reply.status == "incomplete" {

@@ -69,7 +69,7 @@ func (p *preparedInference) normalizeTools(body map[string]any, source wireProto
 func (p *preparedInference) normalizeTool(t map[string]any, source wireProtocol) (map[string]any, error) {
 	kind := str(t["type"])
 	switch source {
-	case messagesProtocol, geminiProtocol:
+	case messagesProtocol:
 		if t["defer_loading"] == true {
 			p.ignore("tools.defer_loading")
 		}

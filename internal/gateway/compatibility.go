@@ -34,7 +34,7 @@ func applyEffort(body map[string]any, source wireProtocol, effort string) {
 		if opts := object(body["reasoning"]); opts != nil && opts["effort"] == nil {
 			opts["effort"] = effort
 		}
-	case messagesProtocol, geminiProtocol:
+	case messagesProtocol:
 		if body["thinking"] != nil || object(body["output_config"])["effort"] != nil {
 			return
 		}
@@ -50,13 +50,6 @@ func applyEffort(body map[string]any, source wireProtocol, effort string) {
 			opts["effort"] = effort
 		}
 	}
-}
-
-func (p *preparedInference) source() wireProtocol {
-	if p.client == geminiProtocol {
-		return messagesProtocol
-	}
-	return p.client
 }
 
 func (p *preparedInference) clampOutput(body map[string]any) error {
@@ -103,7 +96,7 @@ func (p *preparedInference) drop(body map[string]any, prefix string, fields ...s
 }
 
 func (p *preparedInference) adaptRequest(body map[string]any) (map[string]any, error) {
-	source := p.source()
+	source := p.client
 	format, err := takeFormat(body, source)
 	if err != nil {
 		return nil, err

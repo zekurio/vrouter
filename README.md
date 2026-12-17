@@ -1,6 +1,6 @@
 # vrouter
 
-A Go model gateway with a SolidJS management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI, Anthropic, and Gemini compatible endpoints. One admin key opens the dashboard.
+A Go model gateway with a SolidJS management UI, built into one binary for Linux and macOS. It serves Claude and Codex accounts through OpenAI and Anthropic compatible endpoints. One admin key opens the dashboard.
 
 ## Quick start
 
@@ -82,7 +82,7 @@ Put vrouter behind an HTTPS reverse proxy and set `VROUTER_PUBLIC_URL` to the ad
 
 ### Dashboard access
 
-vrouter handles sign-in itself, so the reverse proxy needs no authentication of its own. Route everything to vrouter. `/v1/*` and `/v1beta/*` requests need a vrouter API key, and `/api` routes need the admin key or the dashboard's cookie.
+vrouter handles sign-in itself, so the reverse proxy needs no authentication of its own. Route everything to vrouter. `/v1/*` requests need a vrouter API key, and `/api` routes need the admin key or the dashboard's cookie.
 
 The session cookie is HTTP-only and `SameSite=Strict`. It is `Secure` when the public URL uses `https`. vrouter refuses management writes whose `Origin` is not the public URL.
 
@@ -173,10 +173,9 @@ Send a vrouter client key in `Authorization: Bearer <key>` or `X-Api-Key`. Brows
 | Models | `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models?client_version=…` for the Codex catalog |
 | OpenAI | `POST /v1/chat/completions`, HTTP POST or WebSocket at `/v1/responses`, `POST /v1/responses/compact` for OpenAI and Codex models |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
-| Gemini | `GET /v1beta/models`, `GET /v1beta/models/{id}`, `POST /v1beta/models/{id}:generateContent`, `:streamGenerateContent?alt=sse`, `:countTokens` |
 | Images | `POST /v1/images/generations`, `POST /v1/images/edits` |
 
-Gemini clients can also send `X-Goog-Api-Key` or `?key=` on `/v1beta`. Prefer the header because URLs can appear in proxy logs. Conflicting credentials fail. Use a public model ID from vrouter. Gemini requests run on the same Claude and OpenAI accounts as other protocols. Text, inline images, function declarations, calls and results, a single candidate, and SSE streaming are supported. Google-hosted content, custom safety settings, and audio or video generation are unavailable.
+`/v1beta` is unsupported.
 
 Token counting uses the provider's counting endpoint on Claude and OpenAI API-key accounts. For Codex subscriptions the gateway estimates one token per four bytes of serialized input, instructions and tools and sets `X-Vrouter-Token-Estimate: true`. Images and non-English text can make that estimate inaccurate. Counting never spends a usage reset.
 
@@ -190,19 +189,13 @@ vrouter never moves a request from a subscription account to a paid API-key acco
 
 ### CLI setup
 
-Use a client key in `VROUTER_API_KEY` and replace `MODEL_ID` with a public model ID. Claude Code uses the origin. Antigravity CLI can use the gateway directly without importing a Google login.
+Use a client key in `VROUTER_API_KEY` and replace `MODEL_ID` with a public model ID. Claude Code uses the origin.
 
 ```sh
 export ANTHROPIC_BASE_URL=http://localhost:8080
 export ANTHROPIC_AUTH_TOKEN="$VROUTER_API_KEY"
 claude --model MODEL_ID
-
-export AGY_LLM_GATEWAY_URL=http://localhost:8080
-export AGY_LLM_GATEWAY_API_KEY="$VROUTER_API_KEY"
-agy --model MODEL_ID
 ```
-
-Set `AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai` to use Chat Completions instead of Gemini. For a client that makes requests from a remote server, use an HTTPS address that server can reach.
 
 For Codex, add a provider in `~/.codex/config.toml`. Keep top-level settings above the first table.
 

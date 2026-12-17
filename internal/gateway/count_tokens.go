@@ -9,11 +9,7 @@ import (
 // Token counts are not billable generations. Claude and OpenAI expose
 // dedicated counters. Codex subscriptions have no equivalent endpoint.
 func (p *preparedInference) writeCount(w http.ResponseWriter, n int) {
-	field := "input_tokens"
-	if p.client == geminiProtocol {
-		field = "totalTokens"
-	}
-	writeJSON(w, 200, map[string]int{field: n})
+	writeJSON(w, 200, map[string]int{"input_tokens": n})
 }
 
 func (p *preparedInference) estimateCount(w http.ResponseWriter) {
