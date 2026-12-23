@@ -39,7 +39,7 @@ let
       prePnpmInstall = ''
         export pnpm_config_force_ignores_platform=true
       '';
-      hash = "sha256-NIQnbCGcFhTcGJW/wLo6VYijsANBbizYGJ2CC5COOvM=";
+      hash = "sha256-/8bm+/1R4U28BEiKjJlVQ7G1EjtYorVoK4a0mqAHuDg=";
     };
     buildPhase = ''
       runHook preBuild
