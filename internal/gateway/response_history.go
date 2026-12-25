@@ -7,8 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"vrouter/internal/jsontree"
 )
 
 // Response continuations replay the client's original wire items. Provider
@@ -102,7 +105,7 @@ func (s *server) prepareTurn(r *http.Request, a *inferenceAttempt, p *preparedIn
 	if err != nil {
 		return invalidRequest(err)
 	}
-	turn.input, err = json.Marshal(items)
+	turn.input, err = jsontree.Marshal(items)
 	if err != nil || len(turn.input) > inferenceRequestMax {
 		return invalidRequest(errors.New("Response history exceeds 32 MiB"))
 	}
@@ -129,17 +132,15 @@ func (t *responseTurn) restore(shared *responseCache, body map[string]any) error
 	if data == nil {
 		return errors.New("Previous response not found for this key, model and billing mode. Resend the full input.")
 	}
-	prior := []any{}
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber()
-	if err := d.Decode(&prior); err != nil {
+	saved, err := jsontree.DecodeAll(string(data))
+	if err != nil {
 		return err
 	}
 	items, err := inputItems(body["input"])
 	if err != nil {
 		return err
 	}
-	body["input"] = slices.Concat(prior, items)
+	body["input"] = slices.Concat(list(saved), items)
 	delete(body, "previous_response_id")
 	return nil
 }
@@ -154,7 +155,7 @@ func (t *responseTurn) save(result map[string]any) {
 		return
 	}
 	for _, item := range list(result["output"]) {
-		raw, err := json.Marshal(item)
+		raw, err := jsontree.Marshal(item)
 		if err != nil {
 			return
 		}
@@ -164,7 +165,8 @@ func (t *responseTurn) save(result map[string]any) {
 	if err != nil || len(data) > inferenceRequestMax {
 		return
 	}
-	entry := savedResponse{scope: t.scope, id: id, items: data, expires: time.Now().Add(historyTTL)}
+	// A copy, since id is part of the text of the whole event.
+	entry := savedResponse{scope: t.scope, id: strings.Clone(id), items: data, expires: time.Now().Add(historyTTL)}
 	if t.shared != nil {
 		t.shared.add(entry, 256)
 	}
@@ -193,6 +195,9 @@ type historyWriter struct {
 func (w *historyWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *historyWriter) Write(data []byte) (int, error) {
 	if w.stream {
+		if !bytes.Contains(data, []byte("response.completed")) {
+			return w.ResponseWriter.Write(data)
+		}
 		_ = responseEvents(data, func(event map[string]any) error {
 			if event["type"] == "response.completed" {
 				w.turn.save(object(event["response"]))

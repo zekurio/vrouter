@@ -56,10 +56,29 @@ func policyChannel(provider string) string {
 	return ""
 }
 func modelKey(provider, id string) string { return provider + "\x00" + id }
+
+// wildcardMatches reports whether an ID matches a pattern in which * stands
+// for any text. Case does not matter.
 func wildcardMatches(pattern, id string) bool {
-	pattern = "^" + strings.ReplaceAll(regexp.QuoteMeta(strings.ToLower(strings.TrimSpace(pattern))), `\*`, ".*") + "$"
-	match, _ := regexp.MatchString(pattern, strings.ToLower(id))
-	return match
+	pattern, id = strings.ToLower(strings.TrimSpace(pattern)), strings.ToLower(id)
+	first, rest, wild := strings.Cut(pattern, "*")
+	id, ok := strings.CutPrefix(id, first)
+	if !ok || !wild {
+		return ok && id == ""
+	}
+	// Each part between two stars takes its earliest match, which leaves the
+	// most text for the parts after it. The last part has to end the ID.
+	for {
+		part, next, more := strings.Cut(rest, "*")
+		if !more {
+			return strings.HasSuffix(id, part)
+		}
+		at := strings.Index(id, part)
+		if at < 0 {
+			return false
+		}
+		id, rest = id[at+len(part):], next
+	}
 }
 
 func excludedModel(p modelPolicy, channel, id string) (bool, bool) {

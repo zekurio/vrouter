@@ -2,7 +2,7 @@
 build:
     pnpm --dir web install --frozen-lockfile
     pnpm --dir web build
-    CGO_ENABLED=0 go build -trimpath -o bin/vrouter ./cmd/vrouter
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o bin/vrouter ./cmd/vrouter
 
 # Go on :8080 and Vite on :5173. Restart after Go changes.
 dev:

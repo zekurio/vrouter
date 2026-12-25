@@ -12,11 +12,12 @@ vrouter is a Go model gateway (`internal/gateway`) with a SolidJS UI (`web`) emb
 
 ## Things to know
 
-- Go embeds `web/dist`, so build the UI before building a binary you want to run.
+- Go embeds `web/dist`, so build the UI before building a binary you want to run. The build leaves scripts and styles there compressed only, as `.br` and `.gz`, and `internal/gateway/management.go` serves them.
+- Request and stream code uses `internal/jsontree`, not `encoding/json`. It has to accept, reject and produce the same JSON as `encoding/json` with `UseNumber`.
 - `vrouter.json` in the data directory stores provider credentials in plain text. Set `VROUTER_DATA_DIR` to a scratch directory when you experiment, and keep secrets out of responses and logs.
 - Go JSON types and the TypeScript types in `web/src` are kept in sync by hand. Change both.
 - The UI uses Tailwind v4. `web/src/style.css` holds the theme: colours such as `bg-surface` and `text-muted`, the `light:` variant, and custom breakpoints (`max-sm:` is 600px). `web/src/ui/classes.ts` holds class helpers that several components share. The project has no tailwind-merge, so never put two utilities for one property on an element. The one later in the stylesheet wins, not the one later in the class list.
 - The UI is SolidJS 2, which differs from Solid 1 and from React. Read `web/node_modules/solid-js/CHEATSHEET.md` before you write a component. Don't destructure props, and don't read signals at the top of a component body.
 - Dialogs, menus, selects, tooltips, toasts and the like come from UI SDK (`@ui-sdk/solid`), wrapped once in `web/src/ui`. Pages use those wrappers. Use a UI SDK part directly only for something one page needs and the wrappers lack. Its docs ship in `web/node_modules/@ui-sdk/solid/docs`.
-- `web/src/app` is the shell (session, router, workspace state), `web/src/pages` has one folder per page, and `web/src/lib` has the API client, types and formatting. When the management API changes, change `web/mock` too.
+- `web/src/app` is the shell (session, router, workspace state), `web/src/pages` has one folder per page, each loaded on its own through `web/src/app/pages.ts`, and `web/src/lib` has the API client, types and formatting. When the management API changes, change `web/mock` too.
 - Don't mix subscription accounts and API-key accounts in one inference pool. Falling back from one to the other crosses a billing boundary.

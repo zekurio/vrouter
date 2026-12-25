@@ -294,7 +294,14 @@ func (s *usageStore) reprice(ctx context.Context, native func(provider, model st
 			return 0, err
 		}
 	}
-	return len(updates), tx.Commit()
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.past.forget()
+	return len(updates), nil
 }
 
 // repricedBucket is the primary key of a bucket and its new cost.

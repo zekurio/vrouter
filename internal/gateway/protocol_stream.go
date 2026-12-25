@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Read accounting from the upstream bytes. Translated client events must not
@@ -62,6 +63,7 @@ func (s *server) deliverInference(w http.ResponseWriter, r *http.Request, resp *
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(resp.StatusCode)
 		sink.emitter = &protocolEmitter{w: w, protocol: p.client, reply: reply, includeUsage: p.includeUsage}
+		reader = &flushingReader{source: reader, emitter: sink.emitter}
 	}
 	var err error
 	if p.upstreamStream {
@@ -88,13 +90,19 @@ func (s *server) deliverInference(w http.ResponseWriter, r *http.Request, resp *
 	}
 }
 
+const relayBufferSize = 32 << 10
+
+// relayBuffers holds the read buffers of requests and responses.
+var relayBuffers = sync.Pool{New: func() any { return new([relayBufferSize]byte) }} //nolint:gochecknoglobals // a pool is shared by design
+
 // relayNativeInference copies a response in the client's own format. Only
 // error payloads change, redacted by passthroughScrubber.
 func relayNativeInference(w http.ResponseWriter, r *http.Request, reader io.Reader, attempt *inferenceAttempt, p *preparedInference, account storedAccount) {
 	scrubber := &passthroughScrubber{account: account, stream: p.stream}
-	buf := make([]byte, 32<<10)
+	buf := relayBuffers.Get().(*[relayBufferSize]byte) //nolint:forcetypeassert // the pool holds one type
+	defer relayBuffers.Put(buf)
 	for {
-		n, err := reader.Read(buf)
+		n, err := reader.Read(buf[:])
 		if n > 0 && !relayInferenceChunk(w, scrubber.next(buf[:n]), p.stream) {
 			attempt.cutShort(reasonClientClosed)
 			return
@@ -195,7 +203,7 @@ func writeInferenceReply(w http.ResponseWriter, status int, attempt *inferenceAt
 
 func replyHasPartialTool(reply *protocolReply) bool {
 	for _, b := range reply.blocks {
-		if b.kind == "tool" && objectFromJSON(b.text) == nil {
+		if b.kind == "tool" && objectFromJSON(b.text()) == nil {
 			return true
 		}
 	}
@@ -208,23 +216,20 @@ type protocolSSEEvent struct {
 	data bytes.Buffer
 }
 
-func (e *protocolSSEEvent) field(line string) error {
-	if strings.HasPrefix(line, ":") {
-		return nil
-	}
-	field, value, found := strings.Cut(line, ":")
+func (e *protocolSSEEvent) field(line []byte) error {
+	field, value, found := bytes.Cut(line, []byte(":"))
 	if !found {
 		return nil
 	}
-	value = strings.TrimPrefix(value, " ")
-	switch field {
+	value = bytes.TrimPrefix(value, []byte(" "))
+	switch string(field) {
 	case "event":
-		e.name = value
+		e.name = string(value)
 	case "data":
 		if e.data.Len()+len(value)+1 > 2<<20 {
 			return errors.New("Provider SSE event exceeds 2 MiB")
 		}
-		e.data.WriteString(value)
+		e.data.Write(value)
 		e.data.WriteByte('\n')
 	}
 	return nil
@@ -267,7 +272,7 @@ func readProtocolSSE(reader io.Reader, protocol wireProtocol, sink *replySink) e
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	var event protocolSSEEvent
 	for scanner.Scan() {
-		if line := scanner.Text(); line != "" {
+		if line := scanner.Bytes(); len(line) > 0 {
 			if err := event.field(line); err != nil {
 				return err
 			}
@@ -281,6 +286,9 @@ func readProtocolSSE(reader io.Reader, protocol wireProtocol, sink *replySink) e
 		}
 	}
 	if err := scanner.Err(); err != nil {
+		if gone, ok := errors.AsType[protocolWriteError](err); ok {
+			return gone
+		}
 		return errors.New("Provider stream read failed")
 	}
 	return event.dispatch(protocol, sink)
@@ -407,7 +415,7 @@ func startMessagesBlock(body map[string]any, sink *replySink) error {
 
 // A tool call without input deltas has empty arguments.
 func stopMessagesBlock(b *replyBlock, sink *replySink) error {
-	if b != nil && b.kind == "tool" && b.text == "" {
+	if b != nil && b.kind == "tool" && b.text() == "" {
 		if err := sink.append(b, "{}"); err != nil {
 			return err
 		}

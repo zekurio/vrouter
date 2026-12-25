@@ -6,6 +6,8 @@ import (
 	"errors"
 	"maps"
 	"strings"
+
+	"vrouter/internal/jsontree"
 )
 
 // Provider signatures only work with their original provider. This marker
@@ -36,7 +38,7 @@ func decodeReasoningState(value string) (protocolBlock, error) {
 		return protocolBlock{}, err
 	}
 	provider, item := str(p["provider"]), object(p["item"])
-	if err := fields(p, "provider item block_id order"); err != nil {
+	if err := fields(p, "provider", "item", "block_id", "order"); err != nil {
 		return protocolBlock{}, err
 	}
 	if item == nil {
@@ -77,7 +79,7 @@ func decodeReasoningItem(b *protocolBlock, provider string, item map[string]any)
 		if str(item["type"]) != "thinking" {
 			return unsupported("invalid Claude reasoning state")
 		}
-		if err := fields(item, "type thinking signature"); err != nil {
+		if err := fields(item, "type", "thinking", "signature"); err != nil {
 			return err
 		}
 		b.text = str(item["thinking"])
@@ -116,7 +118,7 @@ func reasoningSummary(value any) (string, error) {
 		if str(part["type"]) != "summary_text" {
 			return "", unsupported("reasoning summary part")
 		}
-		if err := fields(part, "type text"); err != nil {
+		if err := fields(part, "type", "text"); err != nil {
 			return "", err
 		}
 		text, ok := part["text"].(string)
@@ -148,7 +150,7 @@ func parseResponseReasoning(item map[string]any) (protocolBlock, error) {
 }
 
 func validateResponseReasoningContent(item map[string]any) error {
-	if err := fields(item, "type id status summary encrypted_content content"); err != nil {
+	if err := fields(item, "type", "id", "status", "summary", "encrypted_content", "content"); err != nil {
 		return err
 	}
 	if item["content"] == nil {
@@ -163,7 +165,7 @@ func validateResponseReasoningContent(item map[string]any) error {
 		if part == nil {
 			return unsupported("reasoning content part")
 		}
-		if err := fields(part, "type text"); err != nil {
+		if err := fields(part, "type", "text"); err != nil {
 			return err
 		}
 		if part["type"] != "reasoning_text" {
@@ -182,10 +184,10 @@ func prepareReplyReasoning(b *replyBlock) error {
 	}
 	provider, item := b.nativeProvider, b.native
 	if provider == "claude" {
-		item = map[string]any{"type": "thinking", "thinking": b.text, "signature": b.signature}
+		item = map[string]any{"type": "thinking", "thinking": b.text(), "signature": b.signature}
 	}
 	if provider == "" {
-		provider, item = "summary", map[string]any{"text": b.text}
+		provider, item = "summary", map[string]any{"text": b.text()}
 	}
 	var err error
 	b.opaque, err = encodeReasoningState(provider, item, b.id)
@@ -213,12 +215,12 @@ func chatReasoningWithOrder(state string, blocks []*replyBlock) string {
 		case "tool":
 			entry["id"] = b.callID
 		default:
-			entry["length"] = len(b.text)
+			entry["length"] = len(b.text())
 		}
 		order = append(order, entry)
 	}
 	value["order"] = order
-	raw, err = json.Marshal(value)
+	raw, err = jsontree.Marshal(value)
 	if err != nil {
 		return state
 	}
@@ -273,7 +275,7 @@ type chatBlockOrder struct {
 }
 
 func (o *chatBlockOrder) next(entry map[string]any) (protocolBlock, error) {
-	if err := fields(entry, "kind id length"); err != nil {
+	if err := fields(entry, "kind", "id", "length"); err != nil {
 		return protocolBlock{}, err
 	}
 	switch str(entry["kind"]) {

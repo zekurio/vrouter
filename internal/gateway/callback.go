@@ -3,7 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
-	"html/template"
+	"html"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -67,7 +68,7 @@ func (s *server) receiveCallback(w http.ResponseWriter, r *http.Request, id, pat
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 		w.WriteHeader(status)
-		_ = callbackTemplate.Execute(w, page)
+		_, _ = io.WriteString(w, page.html())
 	}()
 	if r.Method != http.MethodGet || r.URL.Path != path || len(r.URL.RawQuery) > 16<<10 {
 		return
@@ -101,13 +102,30 @@ type callbackPage struct {
 	OK                  bool
 }
 
-//nolint:gochecknoglobals // parsed once at startup
-var callbackTemplate = template.Must(template.New("callback").Parse(`<!doctype html>
+// html fills the page in. html/template would do the same, but its use of
+// reflection has the linker keep every exported method in the binary, which
+// adds 2 MB to it.
+func (p callbackPage) html() string {
+	title := html.EscapeString(p.Title)
+	state, back := "", ""
+	if !p.OK {
+		state = `<div class="state">Not connected</div>`
+	}
+	if p.Return != "" {
+		// appURL made the address, so it is always http or https.
+		back = `<a href="` + html.EscapeString(p.Return) + `">Back to vrouter</a>`
+	}
+	return callbackHead + title + callbackStyle + state + "\n<h1>" + title + "</h1>\n<p>" + html.EscapeString(p.Body) + "</p>\n" + back + callbackTail
+}
+
+const (
+	callbackHead = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}} · vrouter</title>
+<title>`
+	callbackStyle = ` · vrouter</title>
 <style>
 :root { color-scheme: dark light; --bg: #000; --muted: #8c8c8c; --text: #f2f2f2; --solid: #f2f2f2; --solid-text: #0a0a0a; --accent: #79bce9; --state: #d4b57a; }
 @media (prefers-color-scheme: light) {
@@ -131,11 +149,10 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 vrouter
 </header>
 <main>
-{{if not .OK}}<div class="state">Not connected</div>{{end}}
-<h1>{{.Title}}</h1>
-<p>{{.Body}}</p>
-{{if .Return}}<a href="{{.Return}}">Back to vrouter</a>{{end}}
+`
+	callbackTail = `
 </main>
 </body>
 </html>
-`))
+`
+)

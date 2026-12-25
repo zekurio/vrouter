@@ -2,10 +2,7 @@ package gateway
 
 import (
 	"context"
-	"database/sql"
-	"encoding/json"
 	"strings"
-	"time"
 )
 
 // Every counter is nonnegative and saturates, including when a provider sends
@@ -43,62 +40,13 @@ func usageMerge() string {
 	return `ON CONFLICT(bucket,provider,model,key_id,speed) DO UPDATE SET ` + strings.Join(updates, ",")
 }
 
-// Delete the pending row in the same transaction as adding the totals. A
-// repeated settlement cannot count twice.
-func (s *usageStore) settle(ctx context.Context, r telemetryRecord, accepted bool) error {
-	if err := validateTelemetryRecord(r); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-	result, err := tx.ExecContext(ctx, `DELETE FROM usage_pending WHERE id=?`, r.ID)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return nil
-	}
-	now := time.Now().UTC()
-	bucket := []any{now.Unix() / usageBucketSeconds * usageBucketSeconds, r.Provider, r.Model, r.KeyID, r.Speed, r.KeyName}
-	if _, err := tx.ExecContext(ctx, usageUpsert(), append(bucket, usageCounts(r, s.prices)...)...); err != nil {
-		return err
-	}
-	if accepted && r.KeyID != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE usage_keys SET tokens=MIN(tokens+?,`+usageCounterCap+`) WHERE key_id=?`, r.TotalTokens, r.KeyID); err != nil {
-			return err
-		}
-	}
-	if err := logRequest(ctx, tx, r, now); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// logRequest keeps the request for the Requests view and drops the oldest
-// beyond the retention limit. The totals already hold what it added.
-func logRequest(ctx context.Context, tx *sql.Tx, r telemetryRecord, now time.Time) error {
-	raw, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_requests VALUES (?,?,?)`, r.ID, now.UnixMilli(), string(raw)); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, usageRequestTrim, usageRequestRetention)
-	return err
-}
-
 type keyUsage struct{ requests, tokens int64 }
 
 func (s *usageStore) keys(ctx context.Context) (map[string]keyUsage, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT key_id,requests,tokens FROM usage_keys`)
+	if err := s.flush(); err != nil {
+		return nil, err
+	}
+	rows, err := s.reader.QueryContext(ctx, `SELECT key_id,requests,tokens FROM usage_keys`)
 	if err != nil {
 		return nil, err
 	}

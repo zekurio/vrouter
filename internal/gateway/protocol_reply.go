@@ -3,21 +3,28 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"vrouter/internal/jsontree"
 )
 
 type replyBlock struct {
-	key, kind, id, callID, name, text string
+	key, kind, id, callID, name       string
 	index                             int
 	done                              bool
 	nativeProvider, signature, opaque string
 	native                            map[string]any
 	tool                              toolIdentity
+	// content is the text so far, or the arguments of a tool call.
+	content strings.Builder
 }
+
+func (b *replyBlock) text() string { return b.content.String() }
+
 type protocolReply struct {
 	id, model, status, stop string
 	blocks                  []*replyBlock
@@ -57,27 +64,27 @@ func (r *protocolReply) responseItem(b *replyBlock, done bool) map[string]any {
 	}
 	switch b.kind {
 	case "tool":
-		item := map[string]any{"type": "function_call", "id": b.id, "call_id": b.callID, "name": b.name, "arguments": b.text, "status": status}
+		item := map[string]any{"type": "function_call", "id": b.id, "call_id": b.callID, "name": b.name, "arguments": b.text(), "status": status}
 		if b.tool.namespace != "" {
 			item["namespace"] = b.tool.namespace
 			item["name"] = b.tool.name
 		}
 		if b.tool.custom {
 			item["type"] = "custom_tool_call"
-			item["input"] = str(objectFromJSON(b.text)["input"])
+			item["input"] = str(objectFromJSON(b.text())["input"])
 			delete(item, "arguments")
 		}
 		return item
 	case "reasoning":
-		item := map[string]any{"type": "reasoning", "id": b.id, "summary": []any{map[string]any{"type": "summary_text", "text": b.text}}}
+		item := map[string]any{"type": "reasoning", "id": b.id, "summary": []any{map[string]any{"type": "summary_text", "text": b.text()}}}
 		if b.opaque != "" {
 			item["encrypted_content"] = b.opaque
 		}
 		return item
 	default:
-		content := map[string]any{"type": "output_text", "text": b.text, "annotations": []any{}}
+		content := map[string]any{"type": "output_text", "text": b.text(), "annotations": []any{}}
 		if b.kind == "refusal" {
-			content = map[string]any{"type": "refusal", "refusal": b.text}
+			content = map[string]any{"type": "refusal", "refusal": b.text()}
 		}
 		return map[string]any{"type": "message", "id": b.id, "role": "assistant", "status": status, "content": []any{content}}
 	}
@@ -185,11 +192,11 @@ func (r *protocolReply) encodeMessages() map[string]any {
 	for _, b := range r.blocks {
 		switch b.kind {
 		case "tool":
-			content = append(content, map[string]any{"type": "tool_use", "id": b.callID, "name": b.name, "input": objectFromJSON(b.text)})
+			content = append(content, map[string]any{"type": "tool_use", "id": b.callID, "name": b.name, "input": objectFromJSON(b.text())})
 		case "reasoning":
-			content = append(content, map[string]any{"type": "thinking", "thinking": b.text, "signature": b.opaque})
+			content = append(content, map[string]any{"type": "thinking", "thinking": b.text(), "signature": b.opaque})
 		default:
-			content = append(content, map[string]any{"type": "text", "text": b.text})
+			content = append(content, map[string]any{"type": "text", "text": b.text()})
 		}
 	}
 	return map[string]any{"id": r.id, "type": "message", "role": "assistant", "model": r.model, "content": content, "stop_reason": r.finishReason(messagesProtocol), "stop_sequence": nil, "usage": r.wireUsage(messagesProtocol)}
@@ -203,16 +210,16 @@ func (r *protocolReply) encodeChat() map[string]any {
 	for _, b := range r.blocks {
 		switch b.kind {
 		case "tool":
-			calls = append(calls, map[string]any{"id": b.callID, "type": "function", "function": map[string]any{"name": b.name, "arguments": b.text}})
+			calls = append(calls, map[string]any{"id": b.callID, "type": "function", "function": map[string]any{"name": b.name, "arguments": b.text()}})
 		case "reasoning":
-			thought += b.text
+			thought += b.text()
 			if b.opaque != "" {
 				states = append(states, b.opaque)
 			}
 		case "refusal":
-			refusal += b.text
+			refusal += b.text()
 		default:
-			text += b.text
+			text += b.text()
 		}
 	}
 	if text != "" {
@@ -240,6 +247,10 @@ type protocolEmitter struct {
 	reply        *protocolReply
 	sequence     int
 	includeUsage bool
+	// frame is the memory of the last event, kept for the next.
+	frame []byte
+	// unsent is set while events wait in the response buffer.
+	unsent bool
 }
 
 type protocolWriteError struct{ error }
@@ -249,21 +260,57 @@ func (e *protocolEmitter) event(name string, body any) error {
 		m["sequence_number"] = e.sequence
 		e.sequence++
 	}
-	data, err := json.Marshal(body)
+	frame, err := jsontree.Append(e.open(name), body)
 	if err != nil {
 		return err
 	}
-	frame := "data: " + string(data) + "\n\n"
+	return e.send(frame)
+}
+
+// open starts the frame of an event, reusing the memory of the last one.
+func (e *protocolEmitter) open(name string) []byte {
+	frame := e.frame[:0]
 	if e.protocol != chatProtocol {
-		frame = "event: " + name + "\n" + frame
+		frame = append(append(append(frame, "event: "...), name...), '\n')
 	}
-	if _, err := fmt.Fprint(e.w, frame); err != nil {
+	return append(frame, "data: "...)
+}
+
+// send ends a frame and writes it to the response buffer.
+func (e *protocolEmitter) send(frame []byte) error {
+	frame = append(frame, "\n\n"...)
+	e.frame = frame
+	if _, err := e.w.Write(frame); err != nil {
 		return protocolWriteError{err}
 	}
+	e.unsent = true
+	return nil
+}
+
+// flush sends the buffered events to the client.
+func (e *protocolEmitter) flush() error {
+	if !e.unsent {
+		return nil
+	}
+	e.unsent = false
 	if err := http.NewResponseController(e.w).Flush(); err != nil {
 		return protocolWriteError{err}
 	}
 	return nil
+}
+
+// flushingReader sends the events made from earlier provider bytes before it
+// waits for more. Events that arrived together leave together.
+type flushingReader struct {
+	source  io.Reader
+	emitter *protocolEmitter
+}
+
+func (r *flushingReader) Read(p []byte) (int, error) {
+	if err := r.emitter.flush(); err != nil {
+		return 0, err
+	}
+	return r.source.Read(p)
 }
 
 func (e *protocolEmitter) chat(delta map[string]any, finish any, usage bool) error {
@@ -377,53 +424,64 @@ func (e *protocolEmitter) delta(b *replyBlock, delta string) error {
 	case responsesProtocol:
 		return e.deltaResponses(b, delta)
 	case messagesProtocol:
-		d := map[string]any{"type": "text_delta", "text": delta}
+		field, kind := "text", "text_delta"
 		if b.kind == "tool" {
-			d = map[string]any{"type": "input_json_delta", "partial_json": delta}
+			field, kind = "partial_json", "input_json_delta"
 		}
 		if b.kind == "reasoning" {
-			d = map[string]any{"type": "thinking_delta", "thinking": delta}
+			field, kind = "thinking", "thinking_delta"
 		}
-		return e.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": b.index, "delta": d})
+		frame := append(e.open("content_block_delta"), `{"delta":{"`+field+`":`...)
+		frame = append(jsontree.AppendString(frame, delta), `,"type":"`+kind+`"},"index":`...)
+		return e.send(append(strconv.AppendInt(frame, int64(b.index), 10), `,"type":"content_block_delta"}`...))
 	case chatProtocol:
 		fallthrough
 	default:
-		d := map[string]any{"content": delta}
-		if b.kind == "tool" {
-			d = map[string]any{"tool_calls": []any{map[string]any{"index": e.toolIndex(b), "function": map[string]any{"arguments": delta}}}}
-		}
-		if b.kind == "reasoning" {
-			d = map[string]any{"reasoning_content": delta}
-		}
-		if b.kind == "refusal" {
-			d = map[string]any{"refusal": delta}
-		}
-		return e.chat(d, nil, false)
+		return e.deltaChat(b, delta)
 	}
+}
+
+// The delta events are written by hand, with the keys in the order Marshal
+// sorts them. A stream is mostly deltas.
+func (e *protocolEmitter) deltaChat(b *replyBlock, delta string) error {
+	frame := append(e.open(""), `{"choices":[{"delta":`...)
+	switch b.kind {
+	case "tool":
+		frame = append(jsontree.AppendString(append(frame, `{"tool_calls":[{"function":{"arguments":`...), delta), `},"index":`...)
+		frame = append(strconv.AppendInt(frame, int64(e.toolIndex(b)), 10), `}]}`...)
+	case "reasoning":
+		frame = append(jsontree.AppendString(append(frame, `{"reasoning_content":`...), delta), '}')
+	case "refusal":
+		frame = append(jsontree.AppendString(append(frame, `{"refusal":`...), delta), '}')
+	default:
+		frame = append(jsontree.AppendString(append(frame, `{"content":`...), delta), '}')
+	}
+	frame = strconv.AppendInt(append(frame, `,"finish_reason":null,"index":0}],"created":`...), e.reply.createdAt(), 10)
+	frame = jsontree.AppendString(append(frame, `,"id":`...), e.reply.id)
+	frame = jsontree.AppendString(append(frame, `,"model":`...), e.reply.model)
+	return e.send(append(frame, `,"object":"chat.completion.chunk"}`...))
 }
 
 func (e *protocolEmitter) deltaResponses(b *replyBlock, delta string) error {
 	if b.tool.custom {
 		return nil
 	}
-	name := "response.output_text.delta"
-	field := "content_index"
-	if b.kind == "tool" {
-		name = "response.function_call_arguments.delta"
-		field = ""
-	}
-	if b.kind == "reasoning" {
-		name = "response.reasoning_summary_text.delta"
-		field = "summary_index"
-	}
-	if b.kind == "refusal" {
+	name, content, summary := "response.output_text.delta", `"content_index":0,`, ""
+	switch b.kind {
+	case "tool":
+		name, content = "response.function_call_arguments.delta", ""
+	case "reasoning":
+		name, content, summary = "response.reasoning_summary_text.delta", "", `,"summary_index":0`
+	case "refusal":
 		name = "response.refusal.delta"
 	}
-	body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, "delta": delta}
-	if field != "" {
-		body[field] = 0
-	}
-	return e.event(name, body)
+	frame := append(append(e.open(name), '{'), content...)
+	frame = jsontree.AppendString(append(frame, `"delta":`...), delta)
+	frame = jsontree.AppendString(append(frame, `,"item_id":`...), b.id)
+	frame = strconv.AppendInt(append(frame, `,"output_index":`...), int64(b.index), 10)
+	frame = strconv.AppendInt(append(frame, `,"sequence_number":`...), int64(e.sequence), 10)
+	e.sequence++
+	return e.send(append(append(frame, summary...), `,"type":"`+name+`"}`...))
 }
 
 func (e *protocolEmitter) stop(b *replyBlock) error {
@@ -464,7 +522,7 @@ func (e *protocolEmitter) stopResponses(b *replyBlock) error {
 		name, value = "response.refusal.done", "refusal"
 	}
 	if b.tool.custom {
-		input := str(objectFromJSON(b.text)["input"])
+		input := str(objectFromJSON(b.text())["input"])
 		if err := e.event("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "item_id": b.id, "output_index": b.index, "delta": input}); err != nil {
 			return err
 		}
@@ -473,7 +531,7 @@ func (e *protocolEmitter) stopResponses(b *replyBlock) error {
 		}
 		return e.event("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": b.index, "item": e.reply.responseItem(b, true)})
 	}
-	body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, value: b.text}
+	body := map[string]any{"type": name, "item_id": b.id, "output_index": b.index, value: b.text()}
 	if field != "" {
 		body[field] = 0
 	}
@@ -481,7 +539,7 @@ func (e *protocolEmitter) stopResponses(b *replyBlock) error {
 		return err
 	}
 	if b.kind == "reasoning" {
-		if err := e.event("response.reasoning_summary_part.done", map[string]any{"type": "response.reasoning_summary_part.done", "item_id": b.id, "output_index": b.index, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": b.text}}); err != nil {
+		if err := e.event("response.reasoning_summary_part.done", map[string]any{"type": "response.reasoning_summary_part.done", "item_id": b.id, "output_index": b.index, "summary_index": 0, "part": map[string]any{"type": "summary_text", "text": b.text()}}); err != nil {
 			return err
 		}
 	} else if b.kind != "tool" {
@@ -493,6 +551,14 @@ func (e *protocolEmitter) stopResponses(b *replyBlock) error {
 }
 
 func (e *protocolEmitter) finish() error {
+	if err := e.end(); err != nil {
+		return err
+	}
+	return e.flush()
+}
+
+// end sends the closing events of the reply.
+func (e *protocolEmitter) end() error {
 	if err := e.begin(); err != nil {
 		return err
 	}
@@ -549,13 +615,7 @@ func (e *protocolEmitter) finishChat() error {
 			return err
 		}
 	}
-	if _, err := fmt.Fprint(e.w, "data: [DONE]\n\n"); err != nil {
-		return protocolWriteError{err}
-	}
-	if err := http.NewResponseController(e.w).Flush(); err != nil {
-		return protocolWriteError{err}
-	}
-	return nil
+	return e.send(append(e.open(""), "[DONE]"...))
 }
 
 // A sink keeps the assembled reply and sends each delta as it arrives.
@@ -612,10 +672,10 @@ func (s *replySink) append(b *replyBlock, text string) error {
 	if b.done {
 		return errors.New("Provider sent a delta after its content block ended")
 	}
-	if len(b.text)+len(text) > 16<<20 {
+	if len(b.text())+len(text) > 16<<20 {
 		return errors.New("Provider output exceeds 16 MiB per content block")
 	}
-	b.text += text
+	b.content.WriteString(text)
 	if s.emitter != nil {
 		return s.emitter.delta(b, text)
 	}
@@ -623,13 +683,13 @@ func (s *replySink) append(b *replyBlock, text string) error {
 }
 
 func (s *replySink) full(b *replyBlock, text string) error {
-	if text == b.text {
+	if text == b.text() {
 		return nil
 	}
-	if !strings.HasPrefix(text, b.text) {
+	if !strings.HasPrefix(text, b.text()) {
 		return errors.New("Provider final content does not match its stream")
 	}
-	return s.append(b, strings.TrimPrefix(text, b.text))
+	return s.append(b, strings.TrimPrefix(text, b.text()))
 }
 
 func (s *replySink) stop(b *replyBlock) error {
@@ -655,7 +715,7 @@ func (s *replySink) finish() error {
 		if err := prepareReplyReasoning(b); err != nil {
 			return err
 		}
-		if b.kind == "tool" && objectFromJSON(b.text) == nil && s.reply.status == "completed" {
+		if b.kind == "tool" && objectFromJSON(b.text()) == nil && s.reply.status == "completed" {
 			return errors.New("Provider returned invalid tool arguments")
 		}
 	}

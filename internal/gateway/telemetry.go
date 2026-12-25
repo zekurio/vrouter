@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -11,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"vrouter/internal/jsontree"
 )
 
 // Telemetry is deliberately narrow: counts, routing identifiers, timing and
@@ -157,6 +158,8 @@ type inferenceAttempt struct {
 	// redact provider error text before it is stored.
 	account storedAccount
 	stream  bool
+	// pending is set once the usage store holds the request as in flight.
+	pending bool
 	// speed is the premium tier the request asked for.
 	speed   string
 	outcome string
@@ -278,12 +281,18 @@ func (s *server) reserve(principal inferenceKey) (bool, int, string) {
 	return true, 0, ""
 }
 
-func (s *server) settle(record telemetryRecord, accepted bool) {
-	// The caller's context may be canceled after a disconnect; accounting must
-	// still commit the interrupted outcome.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := s.store.data.usage.settle(ctx, record, accepted); err != nil {
+// settle stores how a request ended. pending says it was recorded before it
+// went to a provider. The write outlives the request, so a client that
+// disconnects still has its interrupted outcome counted.
+func (s *server) settle(record telemetryRecord, pending, accepted bool) {
+	usage := s.store.data.usage
+	var err error
+	if pending {
+		err = usage.settle(record, accepted)
+	} else {
+		err = usage.refuse(record)
+	}
+	if err != nil {
 		slog.Error("request usage not saved", "request", record.ID, "error", err)
 	}
 }
@@ -474,28 +483,30 @@ func (u *usageParser) totals() usageTotals {
 }
 
 func (u *usageParser) observeSSE(data []byte) {
-	for _, b := range data {
-		if b == '\n' {
-			if !u.dropping {
-				u.processSSELine(u.line)
-			}
-			u.line = u.line[:0]
-			u.dropping = false
-			continue
-		}
-		if u.dropping {
-			continue
-		}
-		if len(u.line) >= maxUsageLineBytes {
+	for len(data) > 0 {
+		line, rest, ended := bytes.Cut(data, []byte("\n"))
+		data = rest
+		switch {
+		case u.dropping:
+		case len(u.line)+len(line) > maxUsageLineBytes:
 			// Bound memory even for hostile or oversized frames: the rest of
 			// this line is discarded, later lines are still parsed.
 			u.line = nil
 			u.eventOverflow = true
 			u.invalidateUsage()
 			u.dropping = true
-			continue
+		case ended && len(u.line) == 0:
+			u.processSSELine(line)
+		default:
+			u.line = append(u.line, line...)
+			if ended {
+				u.processSSELine(u.line)
+			}
 		}
-		u.line = append(u.line, b)
+		if ended {
+			u.line = u.line[:0]
+			u.dropping = false
+		}
 	}
 }
 
@@ -509,9 +520,8 @@ func (u *usageParser) processSSELine(line []byte) {
 	if colon < 0 {
 		return
 	}
-	field := string(bytes.TrimSpace(line[:colon]))
 	value := bytes.TrimSpace(line[colon+1:])
-	switch field {
+	switch string(bytes.TrimSpace(line[:colon])) {
 	case "event":
 		if len(value) <= 64 {
 			u.lastEvent = string(value)
@@ -569,7 +579,47 @@ func (u *usageParser) captureJSON(data []byte) {
 	u.captured += int64(len(data))
 }
 
+// skipDelta handles the content deltas that make up most of a stream without
+// decoding them. It reports false for an event that needs a full read.
+func (u *usageParser) skipDelta(data []byte) bool {
+	text, plain := false, u.lastEvent != "error"
+	end := jsontree.Members(data, func(key, value []byte) {
+		switch string(key) {
+		case "delta":
+			// The delta of a Responses event is text, not the object a usage
+			// envelope holds, so the event counts as unreadable.
+			text = text || value[0] == '"'
+			plain = plain && plainClaudeDelta(value)
+		case "type":
+			plain = plain && string(value) == `"content_block_delta"`
+		case "index":
+		default:
+			plain = false
+		}
+	})
+	if end >= 0 && text {
+		u.invalidateUsage()
+	}
+	return end >= 0 && (text || plain)
+}
+
+// plainClaudeDelta reports whether a delta holds only generated content.
+func plainClaudeDelta(delta []byte) bool {
+	plain := true
+	end := jsontree.Members(delta, func(key, _ []byte) {
+		switch string(key) {
+		case "type", "text", "partial_json", "thinking", "signature":
+		default:
+			plain = false
+		}
+	})
+	return end >= 0 && plain
+}
+
 func (u *usageParser) parseJSON(data []byte) {
+	if u.stream && u.skipDelta(data) {
+		return
+	}
 	var envelope rawUsageEnvelope
 	if json.Unmarshal(data, &envelope) != nil {
 		// Unreadable final usage must not leave earlier counts trusted.

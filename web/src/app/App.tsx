@@ -1,7 +1,7 @@
-import { createSignal, Match, Show, Switch } from "solid-js";
+import { createSignal, Loading, Match, Show, Switch } from "solid-js";
 import { Toaster } from "../ui/Toast";
 import { AppPreferences } from "./AppPreferences";
-import { HelpDialog } from "./HelpDialog";
+import { HelpDialog } from "./pages";
 import { createRouter } from "./router";
 import { createSession } from "./session";
 import { SignedOut } from "./SignedOut";
@@ -58,13 +58,15 @@ export function App() {
       </main>
       <Show when={session.auth()}>
         {(auth) => (
-          <HelpDialog
-            open={help()}
-            publicUrl={auth().publicUrl}
-            onClose={() => {
-              setHelp(false);
-            }}
-          />
+          <Loading>
+            <HelpDialog
+              open={help()}
+              publicUrl={auth().publicUrl}
+              onClose={() => {
+                setHelp(false);
+              }}
+            />
+          </Loading>
         )}
       </Show>
       <Toaster />
