@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math/bits"
 	"slices"
@@ -18,20 +19,37 @@ import (
 func Marshal(value any) ([]byte, error) {
 	buf, _ := buffers.Get().(*[]byte)
 	defer buffers.Put(buf)
-	out, err := Append((*buf)[:0], value)
-	if cap(out) <= maxPooled {
-		*buf = out
-	}
+	out, err := marshalInto(buf, value)
 	if err != nil {
 		return nil, err
 	}
 	return bytes.Clone(out), nil
 }
 
+// Encode writes one newline-terminated JSON value in a single write.
+func Encode(w io.Writer, value any) error {
+	buf, _ := buffers.Get().(*[]byte)
+	defer buffers.Put(buf)
+	out, err := marshalInto(buf, value)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(out, '\n'))
+	return err
+}
+
 // maxPooled keeps an unusually large document from staying in memory.
 const maxPooled = 1 << 20
 
 var buffers = sync.Pool{New: func() any { return new([]byte) }} //nolint:gochecknoglobals // a pool is shared by design
+
+func marshalInto(buf *[]byte, value any) ([]byte, error) {
+	out, err := Append((*buf)[:0], value)
+	if cap(out) <= maxPooled {
+		*buf = out
+	}
+	return out, err
+}
 
 // Append appends what Marshal returns.
 func Append(dst []byte, value any) ([]byte, error) {
