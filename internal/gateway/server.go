@@ -383,9 +383,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if tree, ok := value.(map[string]any); ok {
-		if body, err := jsontree.Marshal(tree); err == nil {
-			_, _ = w.Write(append(body, '\n'))
-		}
+		_ = jsontree.Encode(w, tree)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(value) //nolint:errchkjson // the status is already sent, so a failed encode cannot be reported
