@@ -228,6 +228,14 @@ func redactProviderSecrets(message string, a storedAccount) string {
 // echo a stored credential. Such values are dropped instead of sent, because
 // type, code, and request_id have no safe redacted form.
 func providerFieldContainsSecret(value string, a storedAccount) bool {
+	fits := func(secret string) bool {
+		secret = strings.TrimSpace(secret)
+		return secret != "" && len(secret) <= len(value)
+	}
+	// No encoded form is shorter than the credential itself.
+	if !fits(a.AccessToken) && !fits(a.RefreshToken) && !fits(a.IDToken) {
+		return false
+	}
 	for _, variant := range providerSecretVariants(a) {
 		if strings.Contains(value, variant) {
 			return true

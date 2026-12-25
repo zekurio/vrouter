@@ -92,7 +92,7 @@ func (s *usageStore) quotaHistory(ctx context.Context, accounts, windows []strin
 	// slices always encode.
 	accountList, _ := json.Marshal(accounts)
 	windowList, _ := json.Marshal(windows)
-	rows, err := s.db.QueryContext(ctx, `SELECT account_id,window_id,since,until,remaining,reset_at FROM quota_history WHERE until>=? AND account_id IN (SELECT value FROM json_each(?)) AND window_id IN (SELECT value FROM json_each(?)) ORDER BY account_id,window_id,since`, from.UnixMilli(), string(accountList), string(windowList))
+	rows, err := s.reader.QueryContext(ctx, `SELECT account_id,window_id,since,until,remaining,reset_at FROM quota_history WHERE until>=? AND account_id IN (SELECT value FROM json_each(?)) AND window_id IN (SELECT value FROM json_each(?)) ORDER BY account_id,window_id,since`, from.UnixMilli(), string(accountList), string(windowList))
 	if err != nil {
 		return nil, err
 	}

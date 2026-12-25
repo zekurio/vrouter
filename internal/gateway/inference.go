@@ -66,11 +66,6 @@ func (s *server) serveInferenceAuthorized(w http.ResponseWriter, r *http.Request
 		return
 	}
 	attempt.id = id
-	pending := telemetryRecord{ID: id, KeyID: principal.KeyID, KeyName: principal.KeyName, StartedAt: attempt.startedAt}
-	if err := s.store.data.usage.begin(r.Context(), pending); err != nil {
-		clientError(w, 503, "Usage accounting is unavailable. Try again shortly.")
-		return
-	}
 	prepared, refused := prepare(recorder, r, attempt)
 	if refused != nil {
 		if refused.clientGone {
@@ -84,15 +79,17 @@ func (s *server) serveInferenceAuthorized(w http.ResponseWriter, r *http.Request
 	}
 	principal.Provider = prepared.provider
 	attempt.principal = principal
-	if err := s.store.data.usage.identify(r.Context(), id, boundedField(attempt.model), prepared.provider); err != nil {
-		s.refuseAttempt(r, attempt, recorder, 503, map[string]string{"error": "Usage accounting is unavailable. Try again shortly."})
-		return
-	}
 	if allowed, status, message := s.reserve(principal); !allowed {
 		attempt.outcome = outcomeError
 		s.refuseAttempt(r, attempt, recorder, status, map[string]string{"error": message})
 		return
 	}
+	pending := telemetryRecord{ID: id, KeyID: principal.KeyID, KeyName: boundedField(principal.KeyName), Model: boundedField(attempt.model), Provider: prepared.provider, StartedAt: attempt.startedAt}
+	if err := s.store.data.usage.begin(pending); err != nil {
+		s.refuseAttempt(r, attempt, recorder, 503, map[string]string{"error": "Usage accounting is unavailable. Try again shortly."})
+		return
+	}
+	attempt.pending = true
 	forward(recorder, r, attempt, prepared)
 	s.finishAttempt(attempt, recorder)
 }
@@ -167,7 +164,7 @@ func (s *server) finishAttempt(attempt *inferenceAttempt, recorder *attemptWrite
 		Reason:           attempt.cutReason(outcome),
 		Failure:          attempt.failureSummary(outcome, recorder.errorBody),
 	}
-	s.settle(record, usageAccepted)
+	s.settle(record, attempt.pending, usageAccepted)
 }
 
 // inference answers every /v1 request that is not a supported POST.
@@ -249,7 +246,7 @@ func (s *server) forwardRotation(w http.ResponseWriter, r *http.Request, attempt
 func forwardRequest(r *http.Request, prepared *preparedInference, a storedAccount) (*http.Request, error) {
 	channel := prepared.provider
 	target := prepared.target(a)
-	req, aliases, err := providerInferenceRequest(r.Context(), target, prepared.payload, a, prepared.claudeSessionID)
+	req, aliases, err := providerInferenceRequest(r.Context(), target, prepared.payload, prepared.body, a, prepared.claudeSessionID)
 	if err != nil {
 		return nil, err
 	}

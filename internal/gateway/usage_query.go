@@ -131,7 +131,9 @@ type (
 	usageFold struct {
 		loc *time.Location
 		// Buckets from here on also count toward an hour.
-		hourly, dayEnd, first   int64
+		hourly, dayEnd, first int64
+		// Buckets before this are counted.
+		until                   int64
 		total                   usageSum
 		tiers                   map[string]map[string]int64
 		providers, models, keys map[string]*usageGroupSum
@@ -291,13 +293,17 @@ func (f *usageFold) report() usageReport {
 // report totals every request vrouter has finished. The totals never shrink:
 // they come from the buckets, not from the bounded request log.
 func (s *usageStore) report(ctx context.Context, loc *time.Location) (usageReport, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err := s.flush(); err != nil {
+		return usageReport{}, err
+	}
+	past, at := s.past.load(loc)
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return usageReport{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck // read-only transaction
-	fold := newUsageFold(loc)
-	if err := readUsageRows(ctx, tx, fold); err != nil {
+	fold, err := s.foldUsage(ctx, tx, loc, past, at)
+	if err != nil {
 		return usageReport{}, err
 	}
 	report := fold.report()
@@ -307,9 +313,10 @@ func (s *usageStore) report(ctx context.Context, loc *time.Location) (usageRepor
 	return report, tx.Commit()
 }
 
-func readUsageRows(ctx context.Context, tx *sql.Tx, fold *usageFold) error {
+// readUsageRows adds the buckets the fold lacks, up to a time in seconds.
+func readUsageRows(ctx context.Context, tx *sql.Tx, fold *usageFold, until int64) error {
 	//nolint:gosec // usageColumns holds only fixed schema columns.
-	rows, err := tx.QueryContext(ctx, `SELECT bucket,provider,model,key_id,speed,key_name,`+strings.Join(usageColumns(), ",")+` FROM usage_buckets ORDER BY bucket`)
+	rows, err := tx.QueryContext(ctx, `SELECT bucket,provider,model,key_id,speed,key_name,`+strings.Join(usageColumns(), ",")+` FROM usage_buckets WHERE bucket>=? AND bucket<? ORDER BY bucket`, fold.until, until)
 	if err != nil {
 		return err
 	}
@@ -322,6 +329,7 @@ func readUsageRows(ctx context.Context, tx *sql.Tx, fold *usageFold) error {
 		}
 		fold.add(row)
 	}
+	fold.until = until
 	return rows.Err()
 }
 

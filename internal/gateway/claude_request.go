@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf16"
+
+	"vrouter/internal/jsontree"
 )
 
 const (
@@ -18,14 +19,7 @@ const (
 
 // Adapt only subscription inference. Caller instructions stay intact, but must
 // not share the top-level system slot with the native CLI identity.
-func claudeOAuthPayload(payload map[string]json.RawMessage, account storedAccount, session string) (map[string]json.RawMessage, map[string]string, error) {
-	if account.Provider != "claude" || account.AuthMode != "oauth" {
-		return payload, nil, nil
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, nil, err
-	}
+func claudeOAuthPayload(raw []byte, account storedAccount, session string) (map[string]any, map[string]string, error) {
 	body, err := decodeProtocolJSON(raw)
 	if err != nil {
 		return nil, nil, err
@@ -51,15 +45,7 @@ func claudeOAuthPayload(payload map[string]json.RawMessage, account storedAccoun
 	if err := setClaudeIdentity(body, account, session, native); err != nil {
 		return nil, nil, err
 	}
-	raw, err = encodeClaudeBody(body)
-	if err != nil {
-		return nil, nil, err
-	}
-	var prepared map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &prepared); err != nil {
-		return nil, nil, err
-	}
-	return prepared, aliases, nil
+	return body, aliases, nil
 }
 
 func claudeSystemBlocks(system any) ([]any, error) {
@@ -172,8 +158,6 @@ func claudeBillingHeader(messages []any) string {
 // Session IDs depend on the caller and conversation, never the selected account
 // or the current date. Account rotation and restarts must not rewrite history.
 func claudeSession(payload map[string]json.RawMessage, scope, explicit string) string {
-	var messages []any
-	_ = json.Unmarshal(payload["messages"], &messages)
 	var metadata map[string]any
 	_ = json.Unmarshal(payload["metadata"], &metadata)
 	var identity map[string]any
@@ -187,7 +171,9 @@ func claudeSession(payload map[string]json.RawMessage, scope, explicit string) s
 	if _, session, ok := strings.Cut(str(metadata["user_id"]), "_session_"); ok && session != "" {
 		return claudeUUID(session)
 	}
-	seed := []any{scope, metadata["user_id"], codexSessionAnchor(messages), payload["system"]}
+	var anchor any
+	_ = json.Unmarshal([]byte(historyAnchor(string(payload["messages"]))), &anchor)
+	seed := []any{scope, metadata["user_id"], anchor, payload["system"]}
 	raw, err := json.Marshal(seed)
 	if err != nil {
 		return claudeUUID(scope)
@@ -234,11 +220,5 @@ func setClaudeIdentity(body map[string]any, account storedAccount, session strin
 }
 
 func encodeClaudeBody(body any) ([]byte, error) {
-	var out bytes.Buffer
-	encoder := json.NewEncoder(&out)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(body); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
+	return jsontree.AppendPlain(nil, body)
 }

@@ -291,7 +291,7 @@ func closeSchemaObjects(schema map[string]any) {
 func (p *preparedInference) dropExtensions(body map[string]any, source wireProtocol) error {
 	// Preserve the strict parser for content, billing controls and operations
 	// which would otherwise silently lose history or change execution.
-	allowed := strings.Fields(protocolRequestFields(source))
+	allowed := protocolRequestFields(source)
 	for _, key := range slices.Sorted(maps.Keys(body)) {
 		if body[key] == nil || slices.Contains(allowed, key) {
 			continue

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"vrouter/internal/jsontree"
 )
 
 // passthroughHoldMax bounds how much a native relay holds back while it waits
@@ -18,15 +20,21 @@ const passthroughHoldMax = 32 << 20
 type passthroughScrubber struct {
 	account storedAccount
 	stream  bool
-	pending []byte
 	raw     bool
+	// pending holds what the client has not seen, after the released bytes
+	// that the last call returned. line is where its first unfinished line
+	// starts.
+	pending        []byte
+	released, line int
 }
 
-// next takes provider bytes and returns the bytes ready for the client.
+// next takes provider bytes and returns the bytes ready for the client, which
+// stay valid until the following call.
 func (s *passthroughScrubber) next(data []byte) []byte {
 	if s.raw {
 		return data
 	}
+	s.drop()
 	s.pending = append(s.pending, data...)
 	if len(s.pending) > passthroughHoldMax {
 		s.raw = true
@@ -35,17 +43,28 @@ func (s *passthroughScrubber) next(data []byte) []byte {
 	if !s.stream {
 		return nil
 	}
-	end := sseEventsEnd(s.pending)
-	if end == 0 {
-		return nil
+	for {
+		line, next, ok := nextSSELine(s.pending, s.line)
+		if !ok {
+			return scrubSSEEvents(s.pending[:s.released], s.account)
+		}
+		s.line = next
+		if len(line) == 0 {
+			s.released = next
+		}
 	}
-	out := scrubSSEEvents(s.pending[:end], s.account)
-	s.pending = append([]byte(nil), s.pending[end:]...)
-	return out
+}
+
+// drop forgets the bytes the last call released.
+func (s *passthroughScrubber) drop() {
+	s.pending = s.pending[:copy(s.pending, s.pending[s.released:])]
+	s.line -= s.released
+	s.released = 0
 }
 
 // flush returns whatever is still held back once the provider stops sending.
 func (s *passthroughScrubber) flush() []byte {
+	s.drop()
 	if s.raw || len(s.pending) == 0 {
 		return s.take()
 	}
@@ -69,41 +88,33 @@ func (s *passthroughScrubber) take() []byte {
 // terminator, and false while the line is incomplete. A trailing CR waits
 // for the next byte, which may complete a CRLF.
 func nextSSELine(b []byte, start int) ([]byte, int, bool) {
-	for i := start; i < len(b); i++ {
-		switch b[i] {
-		case '\n':
-			return b[start:i], i + 1, true
-		case '\r':
-			if i+1 == len(b) {
-				return nil, start, false
-			}
-			if b[i+1] == '\n' {
-				return b[start:i], i + 2, true
-			}
-			return b[start:i], i + 1, true
+	end := bytes.IndexByte(b[start:], '\n')
+	line := b[start:]
+	if end >= 0 {
+		line = line[:end]
+	}
+	if cr := bytes.IndexByte(line, '\r'); cr >= 0 {
+		switch after := start + cr + 1; {
+		case after == len(b):
+			return nil, start, false
+		case b[after] == '\n':
+			return line[:cr], after + 1, true
+		default:
+			return line[:cr], after, true
 		}
 	}
-	return nil, start, false
-}
-
-// sseEventsEnd returns the index after the last complete event in b.
-func sseEventsEnd(b []byte) int {
-	end, pos := 0, 0
-	for {
-		line, next, ok := nextSSELine(b, pos)
-		if !ok {
-			return end
-		}
-		if len(line) == 0 {
-			end = next
-		}
-		pos = next
+	if end < 0 {
+		return nil, start, false
 	}
+	return line, start + end + 1, true
 }
 
 // scrubSSEEvents checks each event in b. A trailing event without its blank
 // line, which only reaches here on flush, is checked too.
 func scrubSSEEvents(b []byte, a storedAccount) []byte {
+	if !mayHoldError(b) {
+		return b
+	}
 	var out bytes.Buffer
 	start, pos := 0, 0
 	var lines [][]byte
@@ -176,10 +187,43 @@ func scrubProviderJSON(body []byte, a storedAccount) []byte {
 	return body
 }
 
+// mayHoldError is a quick test for data that cannot carry an error object. An
+// escape such as \u0065 could spell the word another way.
+func mayHoldError(data []byte) bool {
+	return bytes.Contains(data, []byte("error")) || bytes.Contains(data, []byte(`\u00`))
+}
+
+// holdsError reports whether a payload has an error where a provider sends
+// one. Model output that mentions errors does not count.
+func holdsError(data []byte) bool {
+	found := false
+	check := func(key, value []byte) {
+		switch {
+		case bytes.IndexByte(key, '\\') >= 0:
+			found = true
+		case string(key) == "error":
+			found = found || value[0] == '{' || value[0] == '"'
+		}
+	}
+	end := jsontree.Members(data, func(key, value []byte) {
+		check(key, value)
+		switch string(key) {
+		case "type":
+			found = found || string(value) == `"error"` || bytes.IndexByte(value, '\\') >= 0
+		case "response":
+			jsontree.Members(value, check)
+		}
+	})
+	return end >= 0 && found
+}
+
 // scrubProviderPayload redacts the error objects a provider can send in a
 // successful response: a top-level error, a Responses error event, and the
 // error of a failed Responses object. It reports whether anything changed.
 func scrubProviderPayload(data []byte, a storedAccount) ([]byte, bool) {
+	if !mayHoldError(data) || !holdsError(data) {
+		return nil, false
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var payload map[string]any

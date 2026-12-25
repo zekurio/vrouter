@@ -3,13 +3,14 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"vrouter/internal/jsontree"
 )
 
 type socketCacheKey struct{}
@@ -83,7 +84,7 @@ func (s *server) socketTurn(w *socketWriter, r *http.Request, data []byte) error
 	}
 	delete(body, "generate")
 	body["stream"] = true
-	raw, err := json.Marshal(body)
+	raw, err := jsontree.Marshal(body)
 	if err != nil {
 		return err
 	}
@@ -175,7 +176,7 @@ func (w *socketWriter) event(body map[string]any) error {
 	if w.streamID != "" {
 		body["stream_id"] = w.streamID
 	}
-	data, err := json.Marshal(body)
+	data, err := jsontree.Marshal(body)
 	if err != nil {
 		return err
 	}

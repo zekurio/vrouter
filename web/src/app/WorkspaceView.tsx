@@ -1,10 +1,21 @@
-import { Match, Show, Switch } from "solid-js";
-import { AccountsPage } from "../pages/accounts/AccountsPage";
-import { ConnectDialog } from "../pages/accounts/connect/ConnectDialog";
-import { KeysPage } from "../pages/keys/KeysPage";
-import { ModelsPage } from "../pages/models/ModelsPage";
-import { UsagePage } from "../pages/usage/UsagePage";
+import {
+  createEffect,
+  createMemo,
+  Errored,
+  Loading as Pending,
+  Match,
+  Show,
+  Switch,
+} from "solid-js";
 import { Loading, Notice } from "../ui/Feedback";
+import {
+  AccountsPage,
+  ConnectDialog,
+  KeysPage,
+  ModelsPage,
+  preloadPages,
+  UsagePage,
+} from "./pages";
 import type { Router } from "./router";
 import { createWorkspace, useWorkspace, WorkspaceProvider } from "./workspace";
 
@@ -23,29 +34,66 @@ export function WorkspaceView(props: {
     setUnsaved: (unsaved) => props.setUnsaved(unsaved),
   });
   const page = () => props.router.page();
+  // The models page mounts on the first look at it.
+  const models = createMemo<boolean>(
+    (seen) => seen === true || page() === "Models",
+  );
+  createEffect(
+    () => workspace.state() !== null,
+    (loaded) => {
+      if (loaded) preloadPages();
+    },
+  );
   return (
     <WorkspaceProvider value={workspace}>
       <WorkspaceNotices />
       <Show when={workspace.state()}>
-        <Switch>
-          <Match when={page() === "Accounts"}>
-            <AccountsPage />
-          </Match>
-          <Match when={page() === "Keys"}>
-            <KeysPage />
-          </Match>
-          <Match when={page() === "Usage"}>
-            <UsagePage />
-          </Match>
-        </Switch>
-        {/* Stays mounted, so unsaved model drafts survive a look at another
-            page. */}
-        <div hidden={page() !== "Models"}>
-          <ModelsPage active={page() === "Models"} />
-        </div>
-        <ConnectDialog />
+        <Errored fallback={<PageFailed />}>
+          <Pending fallback={<Loading />}>
+            <Switch>
+              <Match when={page() === "Accounts"}>
+                <AccountsPage />
+              </Match>
+              <Match when={page() === "Keys"}>
+                <KeysPage />
+              </Match>
+              <Match when={page() === "Usage"}>
+                <UsagePage />
+              </Match>
+            </Switch>
+            {/* Stays mounted, so unsaved model drafts survive a look at
+                another page. */}
+            <Show when={models()}>
+              <div hidden={page() !== "Models"}>
+                <ModelsPage active={page() === "Models"} />
+              </div>
+            </Show>
+          </Pending>
+          <Pending>
+            <ConnectDialog />
+          </Pending>
+        </Errored>
       </Show>
     </WorkspaceProvider>
+  );
+}
+
+// A page's script did not load: vrouter is unreachable, or was upgraded and
+// no longer has this version's scripts. Loading the dashboard again fixes both.
+function PageFailed() {
+  return (
+    <Notice
+      error
+      action={{
+        label: "Reload",
+        run: () => {
+          location.reload();
+        },
+      }}
+      class="my-3.75"
+    >
+      Could not open this page.
+    </Notice>
   );
 }
 

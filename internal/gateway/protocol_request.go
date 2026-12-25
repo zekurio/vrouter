@@ -9,12 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math/big"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+
+	"vrouter/internal/jsontree"
 )
 
 type wireProtocol string
@@ -146,7 +147,11 @@ type preparedInference struct {
 	speed                  string
 	ignoredParameters      []string
 	// session is the Codex subscription cache affinity key, sent as session-id.
-	session  string
+	session string
+	// body is the encoded request, payload the members within it, and size a
+	// guess at its length.
+	body     []byte
+	size     int
 	payload  map[string]json.RawMessage
 	accounts []storedAccount
 	// images is the Images API operation, generations or edits, of an image
@@ -163,7 +168,7 @@ type preparedInference struct {
 // Select the model before quota admission. The endpoint only selects the
 // client protocol. It does not select the provider or its quota.
 func (s *server) prepareInference(w http.ResponseWriter, r *http.Request, attempt *inferenceAttempt) (*preparedInference, *inferenceError) {
-	payload, model, stream, ierr := readInferencePayload(w, r)
+	payload, size, model, stream, ierr := readInferencePayload(w, r)
 	attempt.model, attempt.stream = model, stream
 	if ierr != nil {
 		return nil, ierr
@@ -185,6 +190,12 @@ func (s *server) prepareInference(w http.ResponseWriter, r *http.Request, attemp
 	}
 	p.includeUsage = object(payload["stream_options"])["include_usage"] == true
 	attempt.native = p.native
+	p.size = size + requestGrowth
+	if !p.forwardsHistory(r, payload) {
+		if err := decodeHistory(payload); err != nil {
+			return nil, invalidRequest(err)
+		}
+	}
 	if p.client == responsesProtocol {
 		if ierr := s.prepareTurn(r, attempt, p, payload); ierr != nil {
 			return nil, ierr
@@ -223,8 +234,7 @@ func (p *preparedInference) setAffinity(explicit, key string, sticky bool) {
 	} else if session == "" {
 		session = p.session
 		if session == "" {
-			var input any
-			_ = json.Unmarshal(p.payload["input"], &input)
+			input := jsontree.Raw(p.payload["input"])
 			session = codexSession(map[string]any{"model": p.native, "input": input})
 		}
 	}
@@ -236,39 +246,55 @@ func (p *preparedInference) setAffinity(explicit, key string, sticky bool) {
 // screenshots grow past 16 MiB.
 const inferenceRequestMax = 32 << 20
 
+// requestBodyReserve bounds the memory set aside for a body on the client's
+// word about its length.
+const requestBodyReserve = 4 << 20
+
+// readRequestBody reads a request body whole. With an error it returns the
+// part that arrived.
+func readRequestBody(source io.Reader, length int64) (string, error) {
+	var body strings.Builder
+	if length > 0 {
+		body.Grow(int(min(length, requestBodyReserve)))
+	}
+	buf := relayBuffers.Get().(*[relayBufferSize]byte) //nolint:forcetypeassert // the pool holds one type
+	defer relayBuffers.Put(buf)
+	_, err := io.CopyBuffer(&body, onlyReader{source}, buf[:])
+	return body.String(), err
+}
+
+// onlyReader hides every method but Read, so io.CopyBuffer uses its buffer.
+type onlyReader struct{ io.Reader }
+
 // readInferencePayload reads the request. A request it refuses still names
 // its model when the model could be read.
-func readInferencePayload(w http.ResponseWriter, r *http.Request) (map[string]any, string, bool, *inferenceError) {
-	var payload map[string]any
-	body := &bodyReader{source: r.Body}
-	d := json.NewDecoder(http.MaxBytesReader(w, body, inferenceRequestMax))
-	d.UseNumber()
-	err := d.Decode(&payload)
-	if err == nil {
-		err = d.Decode(&struct{}{})
-	}
-	if err != io.EOF || payload == nil {
-		model := headModel(body.head)
+func readInferencePayload(w http.ResponseWriter, r *http.Request) (map[string]any, int, string, bool, *inferenceError) {
+	body, err := readRequestBody(http.MaxBytesReader(w, r.Body, inferenceRequestMax), r.ContentLength)
+	if err != nil {
+		model := headModel([]byte(body[:min(len(body), bodyHeadMax)]))
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
-			return nil, model, false, &inferenceError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: "Inference requests are limited to 32 MiB"}
+			return nil, 0, model, false, &inferenceError{status: http.StatusRequestEntityTooLarge, code: "request_too_large", message: "Inference requests are limited to 32 MiB"}
 		}
-		if body.err != nil {
-			return nil, model, false, incompleteBody()
-		}
-		return nil, model, false, &inferenceError{status: 400, message: "Expected a JSON inference request"}
+		return nil, 0, model, false, incompleteBody()
+	}
+	payload, ok := decodeRequest(body)
+	if !ok {
+		return nil, 0, headModel([]byte(body[:min(len(body), bodyHeadMax)])), false, &inferenceError{status: 400, message: "Expected a JSON inference request"}
 	}
 	model, ok := payload["model"].(string)
 	if !ok || model == "" {
-		return nil, "", false, &inferenceError{status: 400, message: "Choose a model"}
+		return nil, 0, "", false, &inferenceError{status: 400, message: "Choose a model"}
 	}
+	// The request log keeps the model for longer than the body it is part of.
+	model = strings.Clone(model)
 	stream := false
 	if value := payload["stream"]; value == nil {
 		// JSON null means omitted, as for every other field.
 		delete(payload, "stream")
 	} else if stream, ok = value.(bool); !ok {
-		return nil, model, false, &inferenceError{status: 400, message: "stream must be a boolean"}
+		return nil, 0, model, false, &inferenceError{status: 400, message: "stream must be a boolean"}
 	}
-	return payload, model, stream, nil
+	return payload, len(body), model, stream, nil
 }
 
 // billingPool keeps a pool within one billing mode, the one of its first
@@ -405,11 +431,8 @@ func (p *preparedInference) marshalPayload(payload map[string]any) *inferenceErr
 			payload["input"] = []any{map[string]any{"role": "user", "content": text}}
 		}
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return &inferenceError{status: 400, message: "Invalid inference request"}
-	}
-	if err := json.Unmarshal(raw, &p.payload); err != nil {
+	var err error
+	if p.body, p.payload, err = jsontree.MarshalMembers(payload, p.size); err != nil {
 		return &inferenceError{status: 400, message: "Invalid inference request"}
 	}
 	return nil
@@ -451,7 +474,7 @@ func codexSession(payload map[string]any) string {
 	if key == "" {
 		seed = []any{payload["model"], payload["instructions"], codexSessionAnchor(payload["input"])}
 	}
-	data, err := json.Marshal(seed)
+	data, err := jsontree.Marshal(seed)
 	if err != nil {
 		return ""
 	}
@@ -462,6 +485,10 @@ func codexSession(payload map[string]any) string {
 // codexSessionAnchor returns the first user item of a Responses input. Items
 // before it, such as a system prompt, are often the same in every conversation.
 func codexSessionAnchor(input any) any {
+	if raw, ok := input.(jsontree.Raw); ok {
+		anchor, _ := jsontree.DecodeAll(historyAnchor(string(raw)))
+		return anchor
+	}
 	items, ok := input.([]any)
 	if !ok {
 		return input
@@ -475,6 +502,24 @@ func codexSessionAnchor(input any) any {
 		return items[0]
 	}
 	return nil
+}
+
+// historyAnchor finds the item of codexSessionAnchor in an encoded array.
+func historyAnchor(raw string) string {
+	first, user := "", ""
+	jsontree.Elements(raw, func(item string) {
+		if first == "" {
+			first = item
+		}
+		if user == "" {
+			jsontree.Members(item, func(key, value string) {
+				if key == "role" && value == `"user"` {
+					user = item
+				}
+			})
+		}
+	})
+	return firstNonEmpty(user, first)
 }
 
 // Codex subscription inference accepts output caps but rejects sampling values.
@@ -599,16 +644,19 @@ func unsupported(field string) error { return unsupportedFeatureError(field) }
 func object(v any) map[string]any    { m, _ := v.(map[string]any); return m }
 func list(v any) []any               { a, _ := v.([]any); return a }
 func str(v any) string               { s, _ := v.(string); return s }
-func fields(m map[string]any, allowed string) error {
-	set := map[string]bool{}
-	for k := range strings.FieldsSeq(allowed) {
-		set[k] = true
-	}
-	// Sorted, so a request with several unsupported fields always names the same one.
-	for _, k := range slices.Sorted(maps.Keys(m)) {
-		if !set[k] && m[k] != nil {
-			return unsupported(k)
+func fields(m map[string]any, allowed ...string) error {
+	first, found := "", false
+	for k, v := range m {
+		if v == nil || slices.Contains(allowed, k) {
+			continue
 		}
+		// A request with several unsupported fields always names the same one.
+		if !found || k < first {
+			first, found = k, true
+		}
+	}
+	if found {
+		return unsupported(first)
 	}
 	return nil
 }
@@ -849,7 +897,7 @@ func claudeToolChoice(c map[string]any, parallel *bool) map[string]any {
 
 func parseProtocolRequest(p map[string]any, source wireProtocol) (protocolRequest, error) {
 	r := protocolRequest{temperature: p["temperature"], topP: p["top_p"]}
-	if err := fields(p, protocolRequestFields(source)); err != nil {
+	if err := fields(p, protocolRequestFields(source)...); err != nil {
 		return r, err
 	}
 	if err := parseRequestOptions(p, source, &r); err != nil {
@@ -880,17 +928,16 @@ func parseProtocolRequest(p map[string]any, source wireProtocol) (protocolReques
 	return r, validateRequestPlacement(r)
 }
 
-func protocolRequestFields(source wireProtocol) string {
-	allowed := "model stream temperature top_p tools tool_choice"
+func protocolRequestFields(source wireProtocol) []string {
 	switch source {
 	case responsesProtocol:
-		allowed += " input instructions max_output_tokens reasoning parallel_tool_calls store include text truncation background metadata service_tier prompt_cache_key"
+		return []string{"model", "stream", "temperature", "top_p", "tools", "tool_choice", "input", "instructions", "max_output_tokens", "reasoning", "parallel_tool_calls", "store", "include", "text", "truncation", "background", "metadata", "service_tier", "prompt_cache_key"}
 	case messagesProtocol:
-		allowed += " messages system max_tokens stop_sequences thinking output_config cache_control metadata service_tier speed"
+		return []string{"model", "stream", "temperature", "top_p", "tools", "tool_choice", "messages", "system", "max_tokens", "stop_sequences", "thinking", "output_config", "cache_control", "metadata", "service_tier", "speed"}
 	case chatProtocol:
-		allowed += " messages max_tokens max_completion_tokens reasoning_effort parallel_tool_calls stop stream_options n logprobs top_logprobs response_format frequency_penalty presence_penalty service_tier store modalities verbosity prompt_cache_key"
+		return []string{"model", "stream", "temperature", "top_p", "tools", "tool_choice", "messages", "max_tokens", "max_completion_tokens", "reasoning_effort", "parallel_tool_calls", "stop", "stream_options", "n", "logprobs", "top_logprobs", "response_format", "frequency_penalty", "presence_penalty", "service_tier", "store", "modalities", "verbosity", "prompt_cache_key"}
 	}
-	return allowed
+	return []string{"model", "stream", "temperature", "top_p", "tools", "tool_choice"}
 }
 
 func validRequestEffort(effort string) bool {
@@ -958,7 +1005,7 @@ func validateOutputOptions(p map[string]any) error {
 		if object(value) == nil {
 			return unsupported("text")
 		}
-		return fields(object(value), "")
+		return fields(object(value))
 	}
 	return nil
 }
@@ -1092,7 +1139,7 @@ func parseResponsesInputItem(value any, r *protocolRequest) error {
 }
 
 func parseResponsesFunctionCall(m map[string]any) (protocolBlock, error) {
-	if err := fields(m, "type id status call_id name arguments caller"); err != nil {
+	if err := fields(m, "type", "id", "status", "call_id", "name", "arguments", "caller"); err != nil {
 		return protocolBlock{}, err
 	}
 	if err := validateDirectCaller(m["caller"]); err != nil {
@@ -1106,7 +1153,7 @@ func parseResponsesFunctionCall(m map[string]any) (protocolBlock, error) {
 }
 
 func parseResponsesFunctionOutput(m map[string]any) (protocolBlock, error) {
-	if err := fields(m, "type id status call_id output caller"); err != nil {
+	if err := fields(m, "type", "id", "status", "call_id", "output", "caller"); err != nil {
 		return protocolBlock{}, err
 	}
 	if err := validateDirectCaller(m["caller"]); err != nil {
@@ -1123,7 +1170,7 @@ func parseResponsesFunctionOutput(m map[string]any) (protocolBlock, error) {
 }
 
 func parseResponsesInputMessage(m map[string]any, r *protocolRequest) error {
-	if err := fields(m, "type id status role content"); err != nil {
+	if err := fields(m, "type", "id", "status", "role", "content"); err != nil {
 		return err
 	}
 	b, err := parseBlocks(m["content"], responsesProtocol)
@@ -1147,7 +1194,7 @@ func parseResponsesReasoningOptions(value any) (string, error) {
 	if o == nil {
 		return "", unsupported("reasoning")
 	}
-	if err := fields(o, "effort summary"); err != nil {
+	if err := fields(o, "effort", "summary"); err != nil {
 		return "", err
 	}
 	if o["effort"] != nil {
@@ -1231,11 +1278,11 @@ func parseMessagesItem(value any, source wireProtocol, r *protocolRequest) error
 	if m == nil {
 		return unsupported("message")
 	}
-	allowed := "role content"
+	allowed := []string{"role", "content"}
 	if source == chatProtocol {
-		allowed += " tool_calls tool_call_id reasoning_content vrouter_reasoning refusal"
+		allowed = append(allowed, "tool_calls", "tool_call_id", "reasoning_content", "vrouter_reasoning", "refusal")
 	}
-	if err := fields(m, allowed); err != nil {
+	if err := fields(m, allowed...); err != nil {
 		return err
 	}
 	role := str(m["role"])
@@ -1335,10 +1382,10 @@ func appendChatToolCalls(b []protocolBlock, value any) ([]protocolBlock, error) 
 		if str(call["type"]) != "function" || f == nil {
 			return nil, unsupported("tool call")
 		}
-		if err := fields(call, "id type function"); err != nil {
+		if err := fields(call, "id", "type", "function"); err != nil {
 			return nil, err
 		}
-		if err := fields(f, "name arguments"); err != nil {
+		if err := fields(f, "name", "arguments"); err != nil {
 			return nil, err
 		}
 		tool := protocolBlock{kind: "tool", id: str(call["id"]), name: str(f["name"]), arguments: str(f["arguments"])}
@@ -1369,7 +1416,7 @@ func parseClaudeThinking(value, maxTokens any) (string, error) {
 	if o == nil {
 		return "", unsupported("thinking")
 	}
-	if err := fields(o, "type budget_tokens display"); err != nil {
+	if err := fields(o, "type", "budget_tokens", "display"); err != nil {
 		return "", err
 	}
 	if display := o["display"]; display != nil && display != "summarized" && display != "omitted" {
@@ -1454,7 +1501,7 @@ func parseRequestTool(value any, source wireProtocol) (map[string]any, error) {
 		if str(t["type"]) != "function" {
 			return nil, unsupported("built-in tool")
 		}
-		if err := fields(t, "type function"); err != nil {
+		if err := fields(t, "type", "function"); err != nil {
 			return nil, err
 		}
 		t = object(t["function"])
@@ -1482,7 +1529,7 @@ func parseClaudeToolDefinition(t map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fields(t, "name description input_schema strict type defer_loading allowed_callers input_examples"); err != nil {
+	if err := fields(t, "name", "description", "input_schema", "strict", "type", "defer_loading", "allowed_callers", "input_examples"); err != nil {
 		return nil, err
 	}
 	if err := validateClaudeToolOptions(t); err != nil {
@@ -1516,7 +1563,7 @@ func validateClaudeToolOptions(t map[string]any) error {
 }
 
 func parseOpenAIToolDefinition(t map[string]any, source wireProtocol) (map[string]any, error) {
-	if err := fields(t, "type name description parameters strict"); err != nil {
+	if err := fields(t, "type", "name", "description", "parameters", "strict"); err != nil {
 		return nil, err
 	}
 	if source == responsesProtocol && str(t["type"]) != "function" {
@@ -1567,7 +1614,7 @@ func parseToolChoiceObject(choice any, source wireProtocol, r *protocolRequest) 
 	case messagesProtocol:
 		return parseClaudeToolChoice(c, r)
 	case chatProtocol:
-		if err := fields(c, "type function"); err != nil {
+		if err := fields(c, "type", "function"); err != nil {
 			return err
 		}
 		f := object(c["function"])
@@ -1578,7 +1625,7 @@ func parseToolChoiceObject(choice any, source wireProtocol, r *protocolRequest) 
 	case responsesProtocol:
 		fallthrough
 	default:
-		if err := fields(c, "type name"); err != nil {
+		if err := fields(c, "type", "name"); err != nil {
 			return err
 		}
 		r.choice = c
@@ -1587,7 +1634,7 @@ func parseToolChoiceObject(choice any, source wireProtocol, r *protocolRequest) 
 }
 
 func parseClaudeToolChoice(c map[string]any, r *protocolRequest) error {
-	if err := fields(c, "type name disable_parallel_tool_use"); err != nil {
+	if err := fields(c, "type", "name", "disable_parallel_tool_use"); err != nil {
 		return err
 	}
 	kind := str(c["type"])
@@ -1692,7 +1739,7 @@ func validateClaudeCacheControl(value any) error {
 	if cache == nil {
 		return unsupported("cache_control")
 	}
-	if err := fields(cache, "type ttl"); err != nil {
+	if err := fields(cache, "type", "ttl"); err != nil {
 		return err
 	}
 	if cache["type"] != "ephemeral" {
@@ -1749,13 +1796,11 @@ func validToolBlock(b protocolBlock) error {
 }
 
 func objectFromJSON(text string) map[string]any {
-	var value map[string]any
-	d := json.NewDecoder(strings.NewReader(text))
-	d.UseNumber()
-	if d.Decode(&value) != nil {
+	value, _, err := jsontree.Decode(text)
+	if err != nil {
 		return nil
 	}
-	return value
+	return object(value)
 }
 
 func parseBlocks(value any, source wireProtocol) ([]protocolBlock, error) {
@@ -1810,7 +1855,7 @@ func parseRequestContentBlock(value any, source wireProtocol) (protocolBlock, er
 }
 
 func parseRequestRefusal(b map[string]any) (protocolBlock, error) {
-	if err := fields(b, "type refusal"); err != nil {
+	if err := fields(b, "type", "refusal"); err != nil {
 		return protocolBlock{}, err
 	}
 	text, ok := b["refusal"].(string)
@@ -1821,7 +1866,7 @@ func parseRequestRefusal(b map[string]any) (protocolBlock, error) {
 }
 
 func parseRequestThinking(b map[string]any) (protocolBlock, error) {
-	if err := fields(b, "type thinking signature"); err != nil {
+	if err := fields(b, "type", "thinking", "signature"); err != nil {
 		return protocolBlock{}, err
 	}
 	signature := str(b["signature"])
@@ -1836,7 +1881,7 @@ func parseRequestThinking(b map[string]any) (protocolBlock, error) {
 }
 
 func parseRequestText(b map[string]any) (protocolBlock, error) {
-	if err := fields(b, "type text annotations"); err != nil {
+	if err := fields(b, "type", "text", "annotations"); err != nil {
 		return protocolBlock{}, err
 	}
 	if len(list(b["annotations"])) > 0 {
@@ -1867,22 +1912,22 @@ func parseRequestImage(b map[string]any, source wireProtocol) (protocolBlock, er
 func requestImageReference(b map[string]any) (string, string, error) {
 	switch str(b["type"]) {
 	case "image":
-		if err := fields(b, "type source"); err != nil {
+		if err := fields(b, "type", "source"); err != nil {
 			return "", "", err
 		}
 		image, err := claudeRequestImageURL(object(b["source"]))
 		return image, "", err
 	case "image_url":
-		if err := fields(b, "type image_url"); err != nil {
+		if err := fields(b, "type", "image_url"); err != nil {
 			return "", "", err
 		}
 		s := object(b["image_url"])
-		if err := fields(s, "url detail"); err != nil {
+		if err := fields(s, "url", "detail"); err != nil {
 			return "", "", err
 		}
 		return str(s["url"]), str(s["detail"]), nil
 	default:
-		if err := fields(b, "type image_url detail"); err != nil {
+		if err := fields(b, "type", "image_url", "detail"); err != nil {
 			return "", "", err
 		}
 		return str(b["image_url"]), str(b["detail"]), nil
@@ -1890,7 +1935,7 @@ func requestImageReference(b map[string]any) (string, string, error) {
 }
 
 func claudeRequestImageURL(s map[string]any) (string, error) {
-	if err := fields(s, "type media_type data url"); err != nil {
+	if err := fields(s, "type", "media_type", "data", "url"); err != nil {
 		return "", err
 	}
 	switch str(s["type"]) {
@@ -1904,13 +1949,13 @@ func claudeRequestImageURL(s map[string]any) (string, error) {
 }
 
 func parseRequestToolUse(b map[string]any) (protocolBlock, error) {
-	if err := fields(b, "type id name input caller"); err != nil {
+	if err := fields(b, "type", "id", "name", "input", "caller"); err != nil {
 		return protocolBlock{}, err
 	}
 	if err := validateDirectCaller(b["caller"]); err != nil {
 		return protocolBlock{}, err
 	}
-	args, err := json.Marshal(b["input"])
+	args, err := jsontree.Marshal(b["input"])
 	if err != nil {
 		return protocolBlock{}, unsupported("tool input")
 	}
@@ -1922,7 +1967,7 @@ func parseRequestToolUse(b map[string]any) (protocolBlock, error) {
 }
 
 func parseRequestToolResult(b map[string]any, source wireProtocol) (protocolBlock, error) {
-	if err := fields(b, "type tool_use_id content is_error"); err != nil {
+	if err := fields(b, "type", "tool_use_id", "content", "is_error"); err != nil {
 		return protocolBlock{}, err
 	}
 	if value := b["is_error"]; value != nil {
@@ -2013,14 +2058,14 @@ func appendResponsesRequestBlock(out []any, b protocolBlock, role string) []any 
 }
 
 func decodeProtocolJSON(data []byte) (map[string]any, error) {
+	value, err := jsontree.DecodeAll(string(data))
+	if result := object(value); err == nil && result != nil {
+		return result, nil
+	}
+	// Decode again for an error that says what is wrong.
 	var result map[string]any
-	d := json.NewDecoder(bytes.NewReader(data))
-	d.UseNumber()
-	if err := d.Decode(&result); err != nil {
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&result); err != nil {
 		return nil, err
 	}
-	if result == nil || d.Decode(&struct{}{}) != io.EOF {
-		return nil, errors.New("Invalid provider JSON")
-	}
-	return result, nil
+	return nil, errors.New("Invalid provider JSON")
 }

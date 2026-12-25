@@ -339,40 +339,44 @@ func requestJSON(ctx context.Context, target string, payload map[string]json.Raw
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
+	return postJSON(ctx, target, data)
+}
+
+func postJSON(ctx context.Context, target string, body []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err == nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	return req, err
 }
 
-func providerInferenceRequest(ctx context.Context, target string, payload map[string]json.RawMessage, account storedAccount, session string) (*http.Request, map[string]string, error) {
-	if account.Provider == "claude" && account.AuthMode == "oauth" && session == "" {
+// providerInferenceRequest builds the request for one account. body is the
+// encoded payload.
+func providerInferenceRequest(ctx context.Context, target string, payload map[string]json.RawMessage, body []byte, account storedAccount, session string) (*http.Request, map[string]string, error) {
+	if account.Provider != "claude" || account.AuthMode != "oauth" {
+		req, err := postJSON(ctx, target, body)
+		if err != nil {
+			return nil, nil, err
+		}
+		providerHeaders(req, account)
+		return req, nil, nil
+	}
+	if session == "" {
 		session = claudeSession(payload, "", "")
 	}
-	prepared, aliases, err := claudeOAuthPayload(payload, account, session)
+	prepared, aliases, err := claudeOAuthPayload(body, account, session)
 	if err != nil {
 		return nil, nil, err
 	}
-	var req *http.Request
-	if account.Provider == "claude" && account.AuthMode == "oauth" {
-		data, signErr := signClaudeBody(prepared)
-		if signErr != nil {
-			return nil, nil, signErr
-		}
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(data))
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-	} else {
-		req, err = requestJSON(ctx, target, prepared)
+	signed, err := signClaudeBody(prepared)
+	if err != nil {
+		return nil, nil, err
 	}
+	req, err := postJSON(ctx, target, signed)
 	if err != nil {
 		return nil, nil, err
 	}
 	providerHeaders(req, account)
-	if account.Provider == "claude" && account.AuthMode == "oauth" {
-		claudeInferenceHeaders(req, prepared, session)
-	}
+	claudeInferenceHeaders(req, prepared, session)
 	return req, aliases, nil
 }

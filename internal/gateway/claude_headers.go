@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+
+	"vrouter/internal/jsontree"
 )
 
-func claudeInferenceHeaders(req *http.Request, payload map[string]json.RawMessage, session string) {
+func claudeInferenceHeaders(req *http.Request, body map[string]any, session string) {
 	req.Header.Set("Anthropic-Beta", "claude-code-20250219")
 	req.Header.Set("User-Agent", "claude-cli/"+claudeCLIVersion+" (external, cli)")
 	req.Header.Set("X-App", "cli")
@@ -28,15 +30,11 @@ func claudeInferenceHeaders(req *http.Request, payload map[string]json.RawMessag
 	} {
 		addAnthropicBeta(req, beta)
 	}
-	var model string
-	_ = json.Unmarshal(payload["model"], &model)
-	if claudeMidSystem(model) {
+	if claudeMidSystem(str(body["model"])) {
 		addAnthropicBeta(req, "mid-conversation-system-2026-04-07")
 		addAnthropicBeta(req, "mid-conversation-tool-changes-2026-07-01")
 	}
-	var thinking map[string]any
-	_ = json.Unmarshal(payload["thinking"], &thinking)
-	if thinking["display"] == nil {
+	if object(body["thinking"])["display"] == nil {
 		addAnthropicBeta(req, "redact-thinking-2026-02-12")
 	}
 }
@@ -44,9 +42,11 @@ func claudeInferenceHeaders(req *http.Request, payload map[string]json.RawMessag
 // Preserve the runtime headers of a native CLI request instead of pairing its
 // billing version with another client's software profile.
 func forwardClaudeNativeHeaders(upstream, incoming *http.Request, payload map[string]json.RawMessage) {
-	var blocks []any
-	if json.Unmarshal(payload["system"], &blocks) != nil || !claudeNativeSystem(blocks) ||
-		!strings.HasPrefix(incoming.Header.Get("User-Agent"), "claude-cli/") || incoming.Header.Get("X-App") != "cli" {
+	if !strings.HasPrefix(incoming.Header.Get("User-Agent"), "claude-cli/") || incoming.Header.Get("X-App") != "cli" {
+		return
+	}
+	system, err := jsontree.DecodeAll(string(payload["system"]))
+	if err != nil || !claudeNativeSystem(list(system)) {
 		return
 	}
 	for _, name := range []string{

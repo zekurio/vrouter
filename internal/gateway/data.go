@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -32,10 +33,31 @@ type diskData struct {
 	Version int `json:"version"`
 }
 
+// dataSnapshot is one version of the data. Nobody may change it.
+type dataSnapshot struct {
+	diskData
+
+	// liveKeys finds a key that is not revoked by the hash of its secret.
+	liveKeys map[string]*keyRecord
+}
+
+func newDataSnapshot(d diskData) *dataSnapshot {
+	s := &dataSnapshot{diskData: d, liveKeys: make(map[string]*keyRecord, len(d.Keys))}
+	for i := range d.Keys {
+		key := &s.Keys[i]
+		if _, taken := s.liveKeys[key.Hash]; !taken && key.RevokedAt == nil {
+			s.liveKeys[key.Hash] = key
+		}
+	}
+	return s
+}
+
 type dataStore struct {
-	mu     sync.Mutex
-	path   string
-	state  diskData
+	mu   sync.Mutex
+	path string
+	// state is replaced whole on every change and never edited in place, so
+	// requests read it without a lock or a copy.
+	state  atomic.Pointer[dataSnapshot]
 	lock   *os.File
 	closed bool
 	usage  *usageStore
@@ -81,7 +103,7 @@ func (s *dataStore) close() error {
 	s.closed = true
 	var usageErr error
 	if s.usage != nil {
-		usageErr = s.usage.db.Close()
+		usageErr = s.usage.close()
 	}
 	err := errors.Join(usageErr, syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN), s.lock.Close())
 	s.lock = nil
@@ -110,7 +132,7 @@ func (s *dataStore) update(mutate func(*diskData) error) error {
 	if s.closed {
 		return errStoreClosed
 	}
-	draft := dataClone(s.state)
+	draft := dataClone(s.state.Load().diskData)
 	if err := mutate(&draft); err != nil {
 		return err
 	}
@@ -120,7 +142,7 @@ func (s *dataStore) update(mutate func(*diskData) error) error {
 	if err := s.write(draft); err != nil {
 		return err
 	}
-	s.state = draft
+	s.state.Store(newDataSnapshot(draft))
 	return nil
 }
 
@@ -169,23 +191,25 @@ func readPrivateState(path string, limit int64) ([]byte, error) {
 }
 
 func (s *dataStore) load() error {
+	var state diskData
 	raw, err := readPrivateState(s.path, dataMaxBytes)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		s.state = diskData{Version: dataVersion}
+		state = diskData{Version: dataVersion}
 	case err != nil:
 		return err
 	case dataFileVersion(raw) == 1:
 		return s.upgrade(raw, 1, upgradeDataV1)
 	case dataFileVersion(raw) == 2:
 		return s.upgrade(raw, 2, upgradeDataV2)
-	case decodeStrict(raw, &s.state) != nil:
+	case decodeStrict(raw, &state) != nil:
 		return errors.New("gateway: data is malformed")
 	}
-	if err := normalizeData(&s.state); err != nil {
+	if err := normalizeData(&state); err != nil {
 		return err
 	}
-	return s.write(s.state)
+	s.state.Store(newDataSnapshot(state))
+	return s.write(state)
 }
 
 // dataFileVersion reads only the version, so an older layout can be told
@@ -228,7 +252,7 @@ func (s *dataStore) upgrade(raw []byte, version int, convert func([]byte) (diskD
 	if err := s.write(state); err != nil {
 		return err
 	}
-	s.state = state
+	s.state.Store(newDataSnapshot(state))
 	slog.Info("data upgraded", "from", version, "to", dataVersion, "backup", backup)
 	return nil
 }

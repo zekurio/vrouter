@@ -51,8 +51,17 @@ const (
 )
 
 type usageStore struct {
-	db     *sql.DB
-	prices *usagePrices
+	// db holds the one connection that writes. Reports read through reader,
+	// so a long history cannot hold up a request.
+	db, reader *sql.DB
+	prices     *usagePrices
+	statements usageStatements
+	past       usagePast
+	// logged counts the rows of the request log. Only the writer uses it.
+	logged int
+	jobs   chan usageJob
+	// closing stops the writer, which closes stopped once the queue is empty.
+	closing, stopped chan struct{}
 }
 
 func openUsageStore(dir string) (*usageStore, error) {
@@ -73,20 +82,47 @@ func openUsageStore(dir string) (*usageStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: abs}
-	options := url.Values{"_pragma": {"busy_timeout(5000)", "synchronous(FULL)"}}
+	db, err := openUsageDB(abs, "synchronous(FULL)")
+	if err != nil {
+		return nil, err
+	}
+	reader, err := openUsageDB(abs, "query_only(1)")
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	// Nobody reads usage while the dashboard is closed.
+	reader.SetConnMaxIdleTime(time.Minute)
+	s := &usageStore{db: db, reader: reader, prices: newUsagePrices(), jobs: make(chan usageJob, usageBatchMax), closing: make(chan struct{}), stopped: make(chan struct{})}
+	if err := s.initialize(); err != nil {
+		_ = errors.Join(reader.Close(), db.Close())
+		return nil, err
+	}
+	go s.runWriter()
+	return s, nil
+}
+
+func openUsageDB(path, pragma string) (*sql.DB, error) {
+	dsn := url.URL{Scheme: "file", Path: path}
+	options := url.Values{"_pragma": {"busy_timeout(5000)", pragma}}
 	dsn.RawQuery = options.Encode()
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &usageStore{db: db, prices: newUsagePrices()}
-	if err := s.initialize(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
+	return db, nil
+}
+
+// flush waits until every request that finished before it is stored, so a
+// report never misses one.
+func (s *usageStore) flush() error { return s.wait(nil) }
+
+// close stores what is still queued and closes the database.
+func (s *usageStore) close() error {
+	close(s.closing)
+	<-s.stopped
+	return errors.Join(s.reader.Close(), s.db.Close())
 }
 
 func (s *usageStore) initialize() error {
@@ -98,6 +134,9 @@ func (s *usageStore) initialize() error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, usageSchema); err != nil {
+		return err
+	}
+	if err := s.prepare(ctx); err != nil {
 		return err
 	}
 	return s.recoverPending(ctx)
@@ -185,12 +224,14 @@ func (s *usageStore) recoverPending(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	jobs := make([]usageJob, 0, len(pending))
 	for _, r := range pending {
-		if err := s.settle(ctx, r, false); err != nil {
+		if err := validateTelemetryRecord(r); err != nil {
 			return err
 		}
+		jobs = append(jobs, usageJob{write: func(b *usageBatch) error { return b.settle(r, false) }})
 	}
-	return nil
+	return s.apply(jobs)
 }
 
 func (s *usageStore) pending(ctx context.Context) ([]telemetryRecord, error) {
@@ -212,26 +253,4 @@ func (s *usageStore) pending(ctx context.Context) ([]telemetryRecord, error) {
 		pending = append(pending, r)
 	}
 	return pending, rows.Err()
-}
-
-func (s *usageStore) begin(ctx context.Context, r telemetryRecord) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck // rollback after commit is harmless
-	if _, err := tx.ExecContext(ctx, `INSERT INTO usage_pending VALUES (?,?,?,?,?,?)`, r.ID, r.KeyID, r.KeyName, r.Model, r.Provider, r.StartedAt.UnixMilli()); err != nil {
-		return err
-	}
-	if r.KeyID != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO usage_keys VALUES (?,1,0) ON CONFLICT(key_id) DO UPDATE SET requests=MIN(requests+1,4611686018427387904)`, r.KeyID); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (s *usageStore) identify(ctx context.Context, id, model, provider string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE usage_pending SET model=?,provider=? WHERE id=?`, model, provider, id)
-	return err
 }

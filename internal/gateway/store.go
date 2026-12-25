@@ -64,11 +64,9 @@ func openStore(dir string) (*accountStore, error) {
 
 func (s *accountStore) close() error { return s.data.close() }
 
-func (s *accountStore) snapshot() diskState {
-	s.data.mu.Lock()
-	defer s.data.mu.Unlock()
-	return storeClone(s.data.state.diskState)
-}
+// snapshot returns the current state. Its slices and maps are shared, so
+// callers must not change them.
+func (s *accountStore) snapshot() diskState { return s.data.state.Load().diskState }
 
 func (s *accountStore) update(mutate func(*diskState) error) error {
 	if mutate == nil {

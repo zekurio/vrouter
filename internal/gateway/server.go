@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"vrouter/internal/jsontree"
 )
 
 // Config configures a gateway.
@@ -149,6 +152,20 @@ func DefaultDataDir() string {
 	return filepath.Join(home, ".local", "state", "vrouter")
 }
 
+// providerTransport returns the transport for provider requests. A provider
+// connection takes several round trips to set up, so it stays open between
+// the turns of a conversation. Pings find one that died in the meantime
+// before a request has to wait on it.
+func providerTransport() *http.Transport {
+	base, _ := http.DefaultTransport.(*http.Transport)
+	transport := base.Clone()
+	transport.ResponseHeaderTimeout = 60 * time.Second
+	transport.IdleConnTimeout = 10 * time.Minute
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: tls.NewLRUClientSessionCache(16)}
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}
+	return transport
+}
+
 // New opens the data directory and returns the gateway handler.
 func New(cfg Config, assets fs.FS) (http.Handler, error) {
 	if err := validateAdminKey(cfg.AdminKey); err != nil {
@@ -163,9 +180,11 @@ func New(cfg Config, assets fs.FS) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, _ := http.DefaultTransport.(*http.Transport)
-	transport := base.Clone()
-	transport.ResponseHeaderTimeout = 60 * time.Second
+	static, err := staticHandler(assets)
+	if err != nil {
+		return nil, err
+	}
+	transport := providerTransport()
 	if cfg.DataDir == "" {
 		cfg.DataDir = DefaultDataDir()
 		if cfg.DataDir == "" {
@@ -190,7 +209,7 @@ func New(cfg Config, assets fs.FS) (http.Handler, error) {
 		catalogs: map[string]catalogCache{}, catalogPending: map[string]chan struct{}{}, refreshFailures: map[string]refreshFailure{},
 		trouble: map[string]time.Time{}, rejected: map[string]time.Time{}, windowWatch: map[string]windowWatch{},
 	}
-	s.handler = s.routes(assets)
+	s.handler = s.routes(static)
 	s.background, s.stopBackground = context.WithCancel(context.Background())
 	watch := s.loadStoredPrices(s.background, priceSource)
 	s.runBackground(s.expireResponses)
@@ -256,7 +275,7 @@ func (s *server) runBackground(work func(ctx context.Context)) bool {
 	return true
 }
 
-func (s *server) routes(assets fs.FS) http.Handler {
+func (s *server) routes(static http.HandlerFunc) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("GET /api/auth", s.authStatus)
@@ -266,8 +285,8 @@ func (s *server) routes(assets fs.FS) http.Handler {
 		pattern string
 		handler http.HandlerFunc
 	}{
-		{"GET /api/state", s.state},
-		{"GET /api/model-settings", s.getModelSettings},
+		{"GET /api/state", compressed(s.state)},
+		{"GET /api/model-settings", compressed(s.getModelSettings)},
 		{"PUT /api/model-settings", s.putModelSettings},
 		{"PATCH /api/accounts", s.updateAccount},
 		{"DELETE /api/accounts", s.removeAccount},
@@ -280,8 +299,8 @@ func (s *server) routes(assets fs.FS) http.Handler {
 		{"POST /api/keys", s.createKey},
 		{"PATCH /api/keys/{id}", s.patchKey},
 		{"DELETE /api/keys/{id}", s.deleteKey},
-		{"GET /api/usage", s.usageHandler},
-		{"GET /api/quota-history", s.quotaHistoryHandler},
+		{"GET /api/usage", compressed(s.usageHandler)},
+		{"GET /api/quota-history", compressed(s.quotaHistoryHandler)},
 	}
 	for _, route := range management {
 		mux.HandleFunc(route.pattern, s.authorize(route.handler))
@@ -293,7 +312,7 @@ func (s *server) routes(assets fs.FS) http.Handler {
 	mux.HandleFunc("/v1beta/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "This protocol is not supported by vrouter"})
 	})
-	mux.HandleFunc("/", staticHandler(assets))
+	mux.HandleFunc("/", static)
 	return mux
 }
 
@@ -363,5 +382,11 @@ func providerLabel(value string) string {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
+	if tree, ok := value.(map[string]any); ok {
+		if body, err := jsontree.Marshal(tree); err == nil {
+			_, _ = w.Write(append(body, '\n'))
+		}
+		return
+	}
 	_ = json.NewEncoder(w).Encode(value) //nolint:errchkjson // the status is already sent, so a failed encode cannot be reported
 }

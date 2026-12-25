@@ -411,4 +411,5 @@ Sign-in works through Vite too. Leave `VROUTER_PUBLIC_URL` unset, or set it to `
 
 - `cmd/vrouter` has startup and import commands.
 - `internal/gateway` has routing, provider adapters, authentication, storage, and management handlers.
+- `internal/jsontree` reads and writes JSON without reflection, and walks a request without decoding all of it.
 - `web/src` has the UI, written in SolidJS 2 on UI SDK components. `web/mock` has the sample API behind `just demo`.

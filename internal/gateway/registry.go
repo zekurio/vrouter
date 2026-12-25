@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -29,11 +28,9 @@ type diskRegistry struct {
 // has no file, lock, or independent persistence path.
 type registryStore struct{ data *dataStore }
 
-func (r *registryStore) snapshot() diskRegistry {
-	r.data.mu.Lock()
-	defer r.data.mu.Unlock()
-	return registryClone(r.data.state.diskRegistry)
-}
+// snapshot returns the current keys. They are shared, so callers must not
+// change them.
+func (r *registryStore) snapshot() diskRegistry { return r.data.state.Load().diskRegistry }
 
 func (r *registryStore) update(mutate func(*diskRegistry) error) error {
 	if mutate == nil {
@@ -138,15 +135,12 @@ func (s *server) keyByHash(secret string) (keyRecord, bool) {
 	if secret == "" {
 		return keyRecord{}, false
 	}
+	// Looking the hash up leaks nothing about a stored one: a caller cannot
+	// steer the SHA-256 of a guess toward it.
 	sum := sha256.Sum256([]byte(secret))
-	digest := hex.EncodeToString(sum[:])
-	for _, key := range s.registry.snapshot().Keys {
-		if key.RevokedAt != nil {
-			continue
-		}
-		if len(key.Hash) == len(digest) && subtle.ConstantTimeCompare([]byte(key.Hash), []byte(digest)) == 1 {
-			return key, true
-		}
+	key, ok := s.registry.data.state.Load().liveKeys[hex.EncodeToString(sum[:])]
+	if !ok {
+		return keyRecord{}, false
 	}
-	return keyRecord{}, false
+	return *key, true
 }

@@ -1,25 +1,18 @@
 package gateway
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/pierrec/xxHash/xxHash64"
+
+	"vrouter/internal/jsontree"
 )
 
 // CCH hashes the final canonical wire body with its own five digits zeroed.
 // Model selectors and dispatch limits are excluded by the native CLI protocol.
-func signClaudeBody(payload map[string]json.RawMessage) ([]byte, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	body, err := decodeProtocolJSON(raw)
-	if err != nil {
-		return nil, err
-	}
+func signClaudeBody(body map[string]any) ([]byte, error) {
 	billing := claudeBillingBlock(body)
 	if billing == nil {
 		return nil, errors.New("Claude subscription request has no billing block")
@@ -37,7 +30,7 @@ func signClaudeBody(payload map[string]json.RawMessage) ([]byte, error) {
 	}
 	text = text[:start] + "00000" + text[start+end:]
 	billing["text"] = text
-	normalized, err := encodeClaudeBody(claudeHashView(body))
+	normalized, err := jsontree.AppendView(nil, body, claudeHashView)
 	if err != nil {
 		return nil, err
 	}
@@ -58,30 +51,15 @@ func claudeBillingBlock(body map[string]any) map[string]any {
 	return nil
 }
 
-func claudeHashView(value any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for key, item := range v {
-			switch key {
-			case "max_tokens", "fallbacks", "fallback_credit_token":
-				continue
-			case "model":
-				if _, ok := item.(string); ok {
-					out[key] = ""
-					continue
-				}
-			}
-			out[key] = claudeHashView(item)
+// claudeHashView leaves out what the checksum does not cover.
+func claudeHashView(key string, value any) (any, bool) {
+	switch key {
+	case "max_tokens", "fallbacks", "fallback_credit_token":
+		return nil, false
+	case "model":
+		if _, ok := value.(string); ok {
+			return "", true
 		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, item := range v {
-			out[i] = claudeHashView(item)
-		}
-		return out
-	default:
-		return value
 	}
+	return value, true
 }
